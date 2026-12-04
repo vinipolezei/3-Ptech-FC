@@ -94,21 +94,14 @@
      * =========================================================================
      * 3º P-TECH FC — PLATAFORMA DE ESTATÍSTICAS E GESTÃO HISTÓRICA
      * =========================================================================
-     * - Acesso público aberto em modo Consulta (sem barreira inicial de login)
-     * - Gatilho discreto/escondido na interface (e atalho Ctrl+Shift+L) que abre
-     *   o modal de autenticação administrativa (ptechfc@gmail.com)
-     * - Todas as ações de cadastro, edição, exclusão, upload e restauração
-     *   exigem sessão de administrador autenticada
      */
 
     const STORAGE_KEY = 'ptechfc_historical_db_v1';
     const SESSION_LOCAL_KEY = 'ptechfc_session_local_v1';
     const SESSION_TEMP_KEY = 'ptechfc_session_temp_v1';
 
-    // Credencial administrativa mestre solicitada
     const MASTER_ADMIN_EMAIL = 'ptechfc@gmail.com';
     const MASTER_ADMIN_SALT = 'ptechfc_master_salt_2026';
-    const MASTER_ADMIN_HASH = '1216e11604986d6080f185086a310908090954524a7852002375743517486753'; // Calculado dinamicamente na inicialização também
 
     function uid(prefix = 'id') {
       return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -154,7 +147,7 @@
           clubName: '3º P-Tech FC',
           updatedAt: new Date().toISOString(),
           version: '1.1.0',
-          remoteSyncUrl: '',
+          remoteSyncUrl: '/api/store',
           remoteApiKey: '',
           lastSyncAt: null,
           publicRegistrationEnabled: false
@@ -176,7 +169,6 @@
       };
     }
 
-    // Garante que a conta administrativa mestre (ptechfc@gmail.com) exista no banco
     async function ensureMasterAdminAccount(db) {
       if (!Array.isArray(db.users)) db.users = [];
       const expectedHash = await hashPassword('Meinha69@', MASTER_ADMIN_SALT);
@@ -205,7 +197,18 @@
         const raw = localStorage.getItem(STORAGE_KEY);
         if (!raw) return createEmptyDatabase();
         const parsed = JSON.parse(raw);
-        return { ...createEmptyDatabase(), ...parsed };
+        const base = createEmptyDatabase();
+        return {
+          ...base,
+          ...parsed,
+          meta: {
+            ...base.meta,
+            ...(parsed.meta || {}),
+            remoteSyncUrl: (parsed.meta && parsed.meta.remoteSyncUrl !== undefined && parsed.meta.remoteSyncUrl !== '')
+              ? parsed.meta.remoteSyncUrl
+              : '/api/store'
+          }
+        };
       } catch (e) {
         console.error('Erro ao carregar banco local:', e);
         return createEmptyDatabase();
@@ -213,7 +216,12 @@
     }
 
     async function saveDB(db) {
-      db.meta.updatedAt = new Date().toISOString();
+      db.meta = {
+        ...createEmptyDatabase().meta,
+        ...(db.meta || {}),
+        updatedAt: new Date().toISOString()
+      };
+
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
       } catch (e) {
@@ -221,14 +229,15 @@
         showToast('Aviso: limite de armazenamento do navegador atingido. Exporte o backup JSON.', 'error');
       }
 
-      if (db.meta.remoteSyncUrl && db.meta.remoteSyncUrl.trim().startsWith('http')) {
+      const endpoint = (db.meta.remoteSyncUrl || '').trim();
+      if (endpoint.length > 0) {
         try {
           const headers = { 'Content-Type': 'application/json' };
           if (db.meta.remoteApiKey) {
             headers['Authorization'] = `Bearer ${db.meta.remoteApiKey}`;
             headers['x-api-key'] = db.meta.remoteApiKey;
           }
-          const resp = await fetch(db.meta.remoteSyncUrl.trim(), {
+          const resp = await fetch(endpoint, {
             method: 'PUT',
             headers,
             body: JSON.stringify(db)
@@ -236,6 +245,9 @@
           if (resp.ok) {
             db.meta.lastSyncAt = new Date().toISOString();
             localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+          } else {
+            const errJson = await resp.json().catch(() => ({}));
+            console.warn('Falha ao gravar em /api/store:', resp.status, errJson.error || '');
           }
         } catch (err) {
           console.warn('Sincronização remota indisponível no momento:', err);
@@ -244,24 +256,40 @@
     }
 
     async function pullRemoteDB(db) {
-      if (!db.meta.remoteSyncUrl || !db.meta.remoteSyncUrl.trim().startsWith('http')) {
+      const endpoint = ((db && db.meta && db.meta.remoteSyncUrl) || '/api/store').trim();
+      if (!endpoint) {
         return { ok: false, message: 'URL de armazenamento persistente remoto não configurada.' };
       }
       try {
         const headers = {};
-        if (db.meta.remoteApiKey) {
+        if (db?.meta?.remoteApiKey) {
           headers['Authorization'] = `Bearer ${db.meta.remoteApiKey}`;
           headers['x-api-key'] = db.meta.remoteApiKey;
         }
-        const resp = await fetch(db.meta.remoteSyncUrl.trim(), { headers });
-        if (!resp.ok) return { ok: false, message: `Falha HTTP ${resp.status} ao consultar servidor.` };
+        const resp = await fetch(endpoint, { headers, cache: 'no-store' });
+        if (resp.status === 404) {
+          return { ok: false, notFound: true, message: 'Nenhum dado salvo no servidor ainda.' };
+        }
+        if (!resp.ok) {
+          return { ok: false, message: `Falha HTTP ${resp.status} ao consultar servidor.` };
+        }
         const remoteData = await resp.json();
         if (!remoteData || !Array.isArray(remoteData.players)) {
           return { ok: false, message: 'Resposta remota inválida.' };
         }
-        const merged = { ...createEmptyDatabase(), ...remoteData };
+        const base = createEmptyDatabase();
+        const merged = {
+          ...base,
+          ...remoteData,
+          meta: {
+            ...base.meta,
+            ...(remoteData.meta || {}),
+            remoteSyncUrl: endpoint,
+            remoteApiKey: db?.meta?.remoteApiKey || remoteData?.meta?.remoteApiKey || '',
+            lastSyncAt: new Date().toISOString()
+          }
+        };
         await ensureMasterAdminAccount(merged);
-        merged.meta.lastSyncAt = new Date().toISOString();
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
         return { ok: true, data: merged };
       } catch (e) {
@@ -699,15 +727,10 @@
       URL.revokeObjectURL(url);
     }
 
-    /**
-     * =========================================================================
-     * ESTADO DA APLICAÇÃO E CONTROLE DE ACESSO (PÚBLICO + LOGIN ESCONDIDO)
-     * =========================================================================
-     */
     const state = {
       db: loadLocalDB(),
-      currentUser: null, // null = visitante público navegando livremente
-      adminLoginModalOpen: false, // Aberto ao clicar no botão escondido ou Ctrl+Shift+L
+      currentUser: null,
+      adminLoginModalOpen: false,
       activeNav: 'dashboard',
       mobileMenuOpen: false,
       globalSearch: '',
@@ -885,11 +908,6 @@
       `;
     }
 
-    /**
-     * =========================================================================
-     * BARRA DE FILTROS GERAIS COMBINÁVEIS
-     * =========================================================================
-     */
     function renderGlobalFiltersBar() {
       const f = state.filters;
       const classroomsForCourse = f.courseId && f.courseId !== 'all'
@@ -1035,11 +1053,6 @@
       render();
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 1: DASHBOARD — PAINEL PRINCIPAL
-     * =========================================================================
-     */
     function renderDashboard(stats) {
       const scorersNames = stats.topScorers.length
         ? stats.topScorers.map(x => `${x.player.jerseyName || x.player.fullName} (${x.goals})`).join(', ')
@@ -1211,11 +1224,6 @@
       `;
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 2: PARTIDAS
-     * =========================================================================
-     */
     function renderMatchesArea(filteredMatches) {
       if (state.selectedMatchId) {
         const m = (state.db.matches || []).find(x => x.id === state.selectedMatchId);
@@ -1527,11 +1535,6 @@
       showToast('Partida excluída e estatísticas recalculadas.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 3: SISTEMA DE JOGADORES
-     * =========================================================================
-     */
     function renderPlayersArea(stats) {
       if (state.selectedPlayerId) {
         const pStat = stats.playersList.find(x => x.player.id === state.selectedPlayerId);
@@ -1781,11 +1784,6 @@
       showToast('Jogador removido.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 4: ADVERSÁRIOS — CURSOS E SALAS
-     * =========================================================================
-     */
     function renderOpponentsArea(stats) {
       const selCourse = state.opponentFilterCourse;
       const selClass = state.opponentFilterClassroom;
@@ -1978,11 +1976,6 @@
       showToast('Sala removida.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 5: CAMPEONATOS
-     * =========================================================================
-     */
     function renderChampionshipsArea(stats) {
       const champs = state.db.championships || [];
       return `
@@ -2069,11 +2062,6 @@
       showToast('Campeonato removido.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 6: ESTATÍSTICAS, ANÁLISES E RANKINGS GERAIS
-     * =========================================================================
-     */
     function renderAnalyticsArea(stats) {
       return `
         ${renderGlobalFiltersBar()}
@@ -2155,11 +2143,6 @@
       `;
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 7: TEMPORADAS E GALERIA DE FOTOS
-     * =========================================================================
-     */
     function renderSeasonsAndGalleryArea() {
       const seasons = state.db.seasons || [];
       const photos = state.db.photos || [];
@@ -2306,11 +2289,6 @@
       showToast('Fotografia excluída.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 8: GERENCIAMENTO DE USUÁRIOS (VISÍVEL APENAS AO ADMIN LOGADO)
-     * =========================================================================
-     */
     function renderUsersArea() {
       if (!isAdmin()) {
         return `<div class="card-sport p-8 text-center text-xs text-slate-500">Área restrita ao administrador.</div>`;
@@ -2394,11 +2372,6 @@
       showToast('Usuário excluído.');
     }
 
-    /**
-     * =========================================================================
-     * ÁREA 9: CONFIGURAÇÕES E BACKUP
-     * =========================================================================
-     */
     function renderSettingsArea() {
       const m = state.db.meta || {};
       return `
@@ -2426,12 +2399,12 @@
             ${
               isAdmin()
                 ? `<form id="remote-sync-form" class="space-y-4 pt-4 border-t border-slate-100">
-                    <div class="text-xs font-bold uppercase tracking-wider text-navy-900">Endpoint de Persistência Remota (Opcional / Produção)</div>
+                    <div class="text-xs font-bold uppercase tracking-wider text-navy-900">Endpoint de Persistência Remota (Produção)</div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
                         <label class="block text-xs font-semibold text-slate-600 mb-1">URL do Endpoint JSON (GET/PUT)</label>
-                        <input type="url" name="remoteSyncUrl" value="${esc(m.remoteSyncUrl || '')}"
-                          placeholder="https://seu-projeto.vercel.app/api/store"
+                        <input type="text" name="remoteSyncUrl" value="${esc(m.remoteSyncUrl || '/api/store')}"
+                          placeholder="/api/store"
                           class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
                       </div>
                       <div>
@@ -2465,7 +2438,16 @@
           showToast('Arquivo de backup inválido.', 'error');
           return;
         }
-        state.db = { ...createEmptyDatabase(), ...parsed };
+        const base = createEmptyDatabase();
+        state.db = {
+          ...base,
+          ...parsed,
+          meta: {
+            ...base.meta,
+            ...(parsed.meta || {}),
+            remoteSyncUrl: base.meta.remoteSyncUrl
+          }
+        };
         await ensureMasterAdminAccount(state.db);
         await saveDB(state.db);
         restoreSession();
@@ -2487,11 +2469,6 @@
       showToast('Dados atualizados a partir do servidor remoto!');
     }
 
-    /**
-     * =========================================================================
-     * EXPORTAÇÕES CSV
-     * =========================================================================
-     */
     function exportMatchesCSV() {
       const list = filterMatches(state.db, state.filters);
       downloadCSV(
@@ -2544,16 +2521,10 @@
       );
     }
 
-    /**
-     * =========================================================================
-     * MODAIS INTERATIVOS (INCLUINDO MODAL DE LOGIN ESCONDIDO DO ADMIN)
-     * =========================================================================
-     */
     function renderModalContainer() {
       const container = document.getElementById('modal-container');
       if (!container) return;
 
-      // Modal de Login Administrativo (acionado pelo botão escondido ou Ctrl+Shift+L)
       if (state.adminLoginModalOpen && !isAdmin()) {
         container.innerHTML = `
           <div onclick="closeHiddenAdminLogin()" class="fixed inset-0 z-50 bg-navy-950/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -2681,7 +2652,6 @@
         return;
       }
 
-      // Lightbox de foto
       if (state.lightboxPhotoId) {
         const ph = (state.db.photos || []).find(p => p.id === state.lightboxPhotoId);
         if (ph) {
@@ -2703,7 +2673,6 @@
         }
       }
 
-      // Modal de Partida
       if (state.matchFormModal.open && state.matchFormModal.draft) {
         const d = state.matchFormModal.draft;
         const classroomsFiltered = d.courseId
@@ -2945,7 +2914,6 @@
         return;
       }
 
-      // Modal de Jogador
       if (state.playerFormModal.open && state.playerFormModal.draft) {
         const d = state.playerFormModal.draft;
         container.innerHTML = `
@@ -3025,7 +2993,6 @@
         return;
       }
 
-      // Modal de Temporada
       if (state.seasonFormModal.open && state.seasonFormModal.draft) {
         const d = state.seasonFormModal.draft;
         container.innerHTML = `
@@ -3073,7 +3040,6 @@
         return;
       }
 
-      // Modal de Campeonato
       if (state.championshipFormModal.open && state.championshipFormModal.draft) {
         const d = state.championshipFormModal.draft;
         container.innerHTML = `
@@ -3117,7 +3083,6 @@
         return;
       }
 
-      // Modal de Foto
       if (state.photoUploadModal.open && state.photoUploadModal.draft) {
         const d = state.photoUploadModal.draft;
         container.innerHTML = `
@@ -3177,7 +3142,6 @@
         return;
       }
 
-      // Modal de Novo Usuário
       if (state.userFormModal.open && state.userFormModal.draft) {
         container.innerHTML = `
           <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4">
@@ -3301,11 +3265,6 @@
       }
     }
 
-    /**
-     * =========================================================================
-     * RENDERIZAÇÃO DE GRÁFICOS
-     * =========================================================================
-     */
     function mountCharts(stats) {
       destroyCharts();
       if (typeof Chart === 'undefined') return;
@@ -3422,11 +3381,6 @@
       }
     }
 
-    /**
-     * =========================================================================
-     * LAYOUT PRINCIPAL (ABERTO PARA TODOS + BOTÃO ESCONDIDO PARA LOGIN ADMIN)
-     * =========================================================================
-     */
     const BASE_NAV_ITEMS = [
       { id: 'dashboard', label: 'Dashboard' },
       { id: 'matches', label: 'Partidas' },
@@ -3499,12 +3453,10 @@
 
       root.innerHTML = `
         <div class="min-h-screen flex flex-col lg:flex-row">
-          <!-- Sidebar Desktop & Mobile -->
           <aside class="no-print ${state.mobileMenuOpen ? 'block' : 'hidden'} lg:block w-full lg:w-64 bg-navy-950 text-white shrink-0 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-navy-900">
             <div>
               <div class="p-5 flex items-center justify-between border-b border-navy-900">
                 <div class="flex items-center gap-3">
-                  <!-- O escudo também funciona como atalho discreto se o visitante clicar -->
                   <div onclick="openHiddenAdminLogin()" class="cursor-pointer select-none" title="3º P-Tech FC">
                     ${renderCrestSVG(40)}
                   </div>
@@ -3549,7 +3501,6 @@
                   : `
                     <div class="flex items-center justify-between text-[11px] text-slate-500 select-none">
                       <span>3º P-Tech FC © 2026</span>
-                      <!-- Botão escondido/discreto no rodapé lateral para abrir o login do Admin de qualquer lugar -->
                       <button type="button" onclick="openHiddenAdminLogin()" aria-label="Acesso restrito"
                         class="w-6 h-6 rounded-full opacity-15 hover:opacity-80 focus:opacity-90 transition flex items-center justify-center text-slate-400 hover:text-blue-400">
                         •
@@ -3560,7 +3511,6 @@
             </div>
           </aside>
 
-          <!-- Área Principal -->
           <div class="flex-1 flex flex-col min-w-0">
             <header class="no-print sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
               <div class="flex items-center gap-3">
@@ -3600,8 +3550,7 @@
                 ${
                   isAdmin()
                     ? `<span class="px-2.5 py-1 rounded-full font-semibold bg-navy-950 text-white">Admin</span>`
-                    : `<!-- Gatilho escondido/invisível no canto superior direito acessível de qualquer tela -->
-                       <button type="button" onclick="openHiddenAdminLogin()" aria-label="Configuração"
+                    : `<button type="button" onclick="openHiddenAdminLogin()" aria-label="Configuração"
                          class="w-7 h-7 rounded-full opacity-0 hover:opacity-20 focus:opacity-40 transition cursor-default"
                          title=""></button>`
                 }
@@ -3623,7 +3572,7 @@
           e.preventDefault();
           if (!canMutate()) return;
           const fd = new FormData(remoteForm);
-          state.db.meta.remoteSyncUrl = (fd.get('remoteSyncUrl') || '').trim();
+          state.db.meta.remoteSyncUrl = (fd.get('remoteSyncUrl') || '/api/store').trim();
           state.db.meta.remoteApiKey = (fd.get('remoteApiKey') || '').trim();
           await saveDB(state.db);
           render();
@@ -3644,7 +3593,6 @@
       render();
     }
 
-    // Atalho de teclado universal Ctrl+Shift+L para abrir o login do Admin de qualquer lugar
     window.addEventListener('keydown', e => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
@@ -3654,9 +3602,15 @@
 
     window.addEventListener('DOMContentLoaded', async () => {
       await ensureMasterAdminAccount(state.db);
-      await saveDB(state.db);
       restoreSession();
       render();
+
+      const pulled = await pullRemoteDB(state.db);
+      if (pulled.ok && pulled.data) {
+        state.db = pulled.data;
+        restoreSession();
+        render();
+      }
     });
   </script>
 </body>
