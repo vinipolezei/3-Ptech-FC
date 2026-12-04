@@ -330,32 +330,6 @@
       return subbedIn;
     }
 
-    function checkMatchGoalDiscrepancy(match) {
-      const goals = match.goals || [];
-      const ptechOwnGoals = goals.filter(g => g.team === 'ptech' && g.scorerType === 'player').length;
-      const ownGoalsForPtech = goals.filter(g => g.team === 'ptech' && g.scorerType === 'own_goal').length;
-      const unknownGoalsForPtech = goals.filter(g => g.team === 'ptech' && g.scorerType === 'unknown').length;
-      const detailedFor = ptechOwnGoals + ownGoalsForPtech + unknownGoalsForPtech;
-
-      const oppGoals = goals.filter(g => g.team === 'opponent').length;
-      const gFor = Number(match.goalsFor || 0);
-      const gAg = Number(match.goalsAgainst || 0);
-
-      const hasDetailedGoals = goals.length > 0;
-      const mismatchFor = hasDetailedGoals && detailedFor !== gFor;
-      const mismatchAgainst = hasDetailedGoals && oppGoals !== gAg;
-
-      return {
-        hasMismatch: mismatchFor || mismatchAgainst,
-        mismatchFor,
-        mismatchAgainst,
-        detailedFor,
-        gFor,
-        oppGoals,
-        gAg
-      };
-    }
-
     function filterMatches(db, filters) {
       return (db.matches || []).filter(m => {
         if (filters.seasonId && filters.seasonId !== 'all' && m.seasonId !== filters.seasonId) return false;
@@ -1264,7 +1238,6 @@
               </div>`
             : `<div class="space-y-3">
                 ${sortedMatches.map(m => {
-                  const disc = checkMatchGoalDiscrepancy(m);
                   const champ = (state.db.championships || []).find(c => c.id === m.championshipId);
                   const season = (state.db.seasons || []).find(s => s.id === m.seasonId);
                   const out = m.status === 'finished' ? getMatchOutcome(m) : null;
@@ -1290,7 +1263,6 @@
                           <span class="text-xs font-medium text-slate-500">${formatDateBR(m.date)} ${m.startTime ? '• ' + esc(m.startTime) : ''}</span>
                           ${champ ? `<span class="text-xs font-semibold text-blue-600">• ${esc(champ.name)}</span>` : ''}
                           ${season ? `<span class="text-xs text-slate-400">(${esc(season.name)})</span>` : ''}
-                          ${disc.hasMismatch ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Revisar gols vs placar</span>` : ''}
                         </div>
                         <div class="text-base sm:text-lg font-extrabold text-navy-950">
                           3º P-Tech FC <span class="text-blue-600 mx-1">${m.goalsFor ?? 0} x ${m.goalsAgainst ?? 0}</span> ${esc(m.opponentName)}
@@ -1333,7 +1305,6 @@
     }
 
     function renderMatchDetailView(m) {
-      const disc = checkMatchGoalDiscrepancy(m);
       const champ = (state.db.championships || []).find(c => c.id === m.championshipId);
       const season = (state.db.seasons || []).find(s => s.id === m.seasonId);
       const course = (state.db.courses || []).find(c => c.id === m.courseId);
@@ -1399,14 +1370,6 @@
             }
           </div>
         </div>
-
-        ${
-          disc.hasMismatch
-            ? `<div class="mb-5 p-4 rounded-xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-900">
-                <b>Aviso de Conferência:</b> Os gols detalhados na súmula (${disc.detailedFor} a favor / ${disc.oppGoals} adversário) diferem do placar final informado (${disc.gFor} x ${disc.gAg}). O placar final foi preservado e nenhum gol fictício foi atribuído.
-              </div>`
-            : ''
-        }
 
         <div class="card-sport p-6 mb-6">
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 mb-3">
