@@ -1285,7 +1285,13 @@
                   return `
                     <div class="card-sport p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
                       <div onclick="openMatchDetail('${esc(m.id)}')" class="cursor-pointer flex-1 min-w-0">
-                        
+                        <div class="flex flex-wrap items-center gap-2 mb-1.5">
+                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${outBadge}">${statusLabel}</span>
+                          <span class="text-xs font-medium text-slate-500">${formatDateBR(m.date)} ${m.startTime ? '• ' + esc(m.startTime) : ''}</span>
+                          ${champ ? `<span class="text-xs font-semibold text-blue-600">• ${esc(champ.name)}</span>` : ''}
+                          ${season ? `<span class="text-xs text-slate-400">(${esc(season.name)})</span>` : ''}
+                          ${disc.hasMismatch ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Revisar gols vs placar</span>` : ''}
+                        </div>
                         <div class="text-base sm:text-lg font-extrabold text-navy-950">
                           3º P-Tech FC <span class="text-blue-600 mx-1">${m.goalsFor ?? 0} x ${m.goalsAgainst ?? 0}</span> ${esc(m.opponentName)}
                           ${m.hasPenalties ? `<span class="text-xs font-semibold text-slate-500 ml-1">(Pênaltis: ${m.penaltiesFor} x ${m.penaltiesAgainst})</span>` : ''}
