@@ -15,7 +15,7 @@ function getRedisClient() {
 
 function isAuthorizedWrite(req) {
   const requiredKey = process.env.STORE_API_KEY;
-  if (!requiredKey) return true; // Se não configurou STORE_API_KEY, permite PUT
+  if (!requiredKey) return true;
 
   const authHeader = req.headers.authorization || '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
