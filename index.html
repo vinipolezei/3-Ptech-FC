@@ -229,7 +229,7 @@
         showToast('Aviso: limite de armazenamento do navegador atingido. Exporte o backup JSON.', 'error');
       }
 
-      const endpoint = (db.meta.remoteSyncUrl || '').trim();
+      const endpoint = (db.meta.remoteSyncUrl || '/api/store').trim();
       if (endpoint.length > 0) {
         try {
           const headers = { 'Content-Type': 'application/json' };
@@ -238,9 +238,9 @@
             headers['x-api-key'] = db.meta.remoteApiKey;
           }
           const resp = await fetch(endpoint, {
-            method: 'PUT',
+            method: 'POST',
             headers,
-            body: JSON.stringify(db)
+            body: JSON.stringify({ data: db })
           });
           if (resp.ok) {
             db.meta.lastSyncAt = new Date().toISOString();
@@ -266,16 +266,17 @@
           headers['Authorization'] = `Bearer ${db.meta.remoteApiKey}`;
           headers['x-api-key'] = db.meta.remoteApiKey;
         }
-        const resp = await fetch(endpoint, { headers, cache: 'no-store' });
+        const resp = await fetch(endpoint, { method: 'GET', headers, cache: 'no-store' });
         if (resp.status === 404) {
           return { ok: false, notFound: true, message: 'Nenhum dado salvo no servidor ainda.' };
         }
         if (!resp.ok) {
           return { ok: false, message: `Falha HTTP ${resp.status} ao consultar servidor.` };
         }
-        const remoteData = await resp.json();
+        const payload = await resp.json();
+        const remoteData = payload && typeof payload === 'object' && 'data' in payload ? payload.data : payload;
         if (!remoteData || !Array.isArray(remoteData.players)) {
-          return { ok: false, message: 'Resposta remota inválida.' };
+          return { ok: false, notFound: true, message: 'Nenhum dado salvo no servidor ainda.' };
         }
         const base = createEmptyDatabase();
         const merged = {
@@ -2402,7 +2403,7 @@
                     <div class="text-xs font-bold uppercase tracking-wider text-navy-900">Endpoint de Persistência Remota (Produção)</div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
-                        <label class="block text-xs font-semibold text-slate-600 mb-1">URL do Endpoint JSON (GET/PUT)</label>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">URL do Endpoint JSON (GET/POST)</label>
                         <input type="text" name="remoteSyncUrl" value="${esc(m.remoteSyncUrl || '/api/store')}"
                           placeholder="/api/store"
                           class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
