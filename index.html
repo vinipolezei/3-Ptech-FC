@@ -1,0 +1,3663 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3º P-Tech FC — Plataforma de Estatísticas e Gestão Histórica</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+          },
+          colors: {
+            navy: {
+              950: '#0F172A',
+              900: '#172B4D',
+              800: '#1E3A5F',
+            },
+            ice: '#F1F5F9',
+            accent: '#3B82F6',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --navy-primary: #0F172A;
+      --navy-secondary: #172B4D;
+      --bg-light: #F1F5F9;
+      --accent-blue: #3B82F6;
+    }
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #F1F5F9;
+      color: #0F172A;
+    }
+    .card-sport {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 0.875rem;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+    }
+    .card-sport:hover {
+      border-color: #CBD5E1;
+      box-shadow: 0 6px 16px -4px rgba(15, 23, 42, 0.08);
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #172B4D 0%, #3B82F6 100%);
+      color: #FFFFFF;
+      transition: all 0.15s ease;
+    }
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(59, 130, 246, 0.35);
+    }
+    .btn-primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #F1F5F9;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #94A3B8;
+      border-radius: 9999px;
+    }
+    @media print {
+      .no-print { display: none !important; }
+      body { background: #FFFFFF !important; }
+      .card-sport { box-shadow: none !important; border: 1px solid #CBD5E1 !important; }
+      .print-only-header { display: block !important; }
+    }
+    .print-only-header { display: none; }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-blue-600 selection:text-white">
+  <div id="app"></div>
+
+  <script>
+    /**
+     * =========================================================================
+     * 3º P-TECH FC — PLATAFORMA DE ESTATÍSTICAS E GESTÃO HISTÓRICA
+     * =========================================================================
+     * - Acesso público aberto em modo Consulta (sem barreira inicial de login)
+     * - Gatilho discreto/escondido na interface (e atalho Ctrl+Shift+L) que abre
+     *   o modal de autenticação administrativa (ptechfc@gmail.com)
+     * - Todas as ações de cadastro, edição, exclusão, upload e restauração
+     *   exigem sessão de administrador autenticada
+     */
+
+    const STORAGE_KEY = 'ptechfc_historical_db_v1';
+    const SESSION_LOCAL_KEY = 'ptechfc_session_local_v1';
+    const SESSION_TEMP_KEY = 'ptechfc_session_temp_v1';
+
+    // Credencial administrativa mestre solicitada
+    const MASTER_ADMIN_EMAIL = 'ptechfc@gmail.com';
+    const MASTER_ADMIN_SALT = 'ptechfc_master_salt_2026';
+    const MASTER_ADMIN_HASH = '1216e11604986d6080f185086a310908090954524a7852002375743517486753'; // Calculado dinamicamente na inicialização também
+
+    function uid(prefix = 'id') {
+      return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    async function hashPassword(password, salt) {
+      const encoder = new TextEncoder();
+      const data = encoder.encode(`${salt}:${password}`);
+      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function esc(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatDateBR(isoDate) {
+      if (!isoDate) return '-';
+      const parts = String(isoDate).split('-');
+      if (parts.length !== 3) return isoDate;
+      return `${parts[2]}/${parts[1]}/${parts[0]}`;
+    }
+
+    function getPeriodFromTime(timeStr) {
+      if (!timeStr || !timeStr.includes(':')) return 'unknown';
+      const hour = parseInt(timeStr.split(':')[0], 10);
+      if (isNaN(hour)) return 'unknown';
+      if (hour >= 5 && hour < 12) return 'morning';
+      if (hour >= 12 && hour < 18) return 'afternoon';
+      return 'night';
+    }
+
+    function createEmptyDatabase() {
+      return {
+        meta: {
+          clubName: '3º P-Tech FC',
+          updatedAt: new Date().toISOString(),
+          version: '1.1.0',
+          remoteSyncUrl: '',
+          remoteApiKey: '',
+          lastSyncAt: null,
+          publicRegistrationEnabled: false
+        },
+        users: [],
+        loginSecurity: {
+          failedAttempts: {},
+          maxAttempts: 5,
+          lockoutMinutes: 5,
+          recoveryCodes: {}
+        },
+        seasons: [],
+        championships: [],
+        courses: [],
+        classrooms: [],
+        players: [],
+        matches: [],
+        photos: []
+      };
+    }
+
+    // Garante que a conta administrativa mestre (ptechfc@gmail.com) exista no banco
+    async function ensureMasterAdminAccount(db) {
+      if (!Array.isArray(db.users)) db.users = [];
+      const expectedHash = await hashPassword('Meinha69@', MASTER_ADMIN_SALT);
+      const existingIdx = db.users.findIndex(u => u.email && u.email.toLowerCase() === MASTER_ADMIN_EMAIL);
+      if (existingIdx === -1) {
+        db.users.unshift({
+          id: 'usr_master_admin',
+          name: 'Administrador 3º P-Tech FC',
+          email: MASTER_ADMIN_EMAIL,
+          role: 'admin',
+          salt: MASTER_ADMIN_SALT,
+          passwordHash: expectedHash,
+          active: true,
+          createdAt: '2026-01-01'
+        });
+      } else {
+        db.users[existingIdx].role = 'admin';
+        db.users[existingIdx].active = true;
+        db.users[existingIdx].salt = MASTER_ADMIN_SALT;
+        db.users[existingIdx].passwordHash = expectedHash;
+      }
+    }
+
+    function loadLocalDB() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createEmptyDatabase();
+        const parsed = JSON.parse(raw);
+        return { ...createEmptyDatabase(), ...parsed };
+      } catch (e) {
+        console.error('Erro ao carregar banco local:', e);
+        return createEmptyDatabase();
+      }
+    }
+
+    async function saveDB(db) {
+      db.meta.updatedAt = new Date().toISOString();
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      } catch (e) {
+        console.error('Erro ao salvar no localStorage:', e);
+        showToast('Aviso: limite de armazenamento do navegador atingido. Exporte o backup JSON.', 'error');
+      }
+
+      if (db.meta.remoteSyncUrl && db.meta.remoteSyncUrl.trim().startsWith('http')) {
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (db.meta.remoteApiKey) {
+            headers['Authorization'] = `Bearer ${db.meta.remoteApiKey}`;
+            headers['x-api-key'] = db.meta.remoteApiKey;
+          }
+          const resp = await fetch(db.meta.remoteSyncUrl.trim(), {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify(db)
+          });
+          if (resp.ok) {
+            db.meta.lastSyncAt = new Date().toISOString();
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+          }
+        } catch (err) {
+          console.warn('Sincronização remota indisponível no momento:', err);
+        }
+      }
+    }
+
+    async function pullRemoteDB(db) {
+      if (!db.meta.remoteSyncUrl || !db.meta.remoteSyncUrl.trim().startsWith('http')) {
+        return { ok: false, message: 'URL de armazenamento persistente remoto não configurada.' };
+      }
+      try {
+        const headers = {};
+        if (db.meta.remoteApiKey) {
+          headers['Authorization'] = `Bearer ${db.meta.remoteApiKey}`;
+          headers['x-api-key'] = db.meta.remoteApiKey;
+        }
+        const resp = await fetch(db.meta.remoteSyncUrl.trim(), { headers });
+        if (!resp.ok) return { ok: false, message: `Falha HTTP ${resp.status} ao consultar servidor.` };
+        const remoteData = await resp.json();
+        if (!remoteData || !Array.isArray(remoteData.players)) {
+          return { ok: false, message: 'Resposta remota inválida.' };
+        }
+        const merged = { ...createEmptyDatabase(), ...remoteData };
+        await ensureMasterAdminAccount(merged);
+        merged.meta.lastSyncAt = new Date().toISOString();
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        return { ok: true, data: merged };
+      } catch (e) {
+        return { ok: false, message: `Erro de conexão: ${e.message}` };
+      }
+    }
+
+    /**
+     * =========================================================================
+     * MOTOR ESTATÍSTICO CENTRALIZADO
+     * =========================================================================
+     */
+    function getMatchOutcome(match) {
+      if (match.hasPenalties) {
+        const pFor = Number(match.penaltiesFor || 0);
+        const pAg = Number(match.penaltiesAgainst || 0);
+        if (pFor > pAg) return 'W';
+        if (pFor < pAg) return 'L';
+        return 'D';
+      }
+      const gFor = Number(match.goalsFor || 0);
+      const gAg = Number(match.goalsAgainst || 0);
+      if (gFor > gAg) return 'W';
+      if (gFor < gAg) return 'L';
+      return 'D';
+    }
+
+    function didPlayerParticipate(match, playerId) {
+      const lineupEntry = (match.lineup || []).find(l => l.playerId === playerId);
+      const subbedIn = (match.substitutions || []).some(s => s.inPlayerId === playerId);
+      if (lineupEntry) {
+        if (lineupEntry.role === 'starter') {
+          return lineupEntry.enteredField !== false;
+        }
+        return lineupEntry.enteredField === true || subbedIn;
+      }
+      return subbedIn;
+    }
+
+    function checkMatchGoalDiscrepancy(match) {
+      const goals = match.goals || [];
+      const ptechOwnGoals = goals.filter(g => g.team === 'ptech' && g.scorerType === 'player').length;
+      const ownGoalsForPtech = goals.filter(g => g.team === 'ptech' && g.scorerType === 'own_goal').length;
+      const unknownGoalsForPtech = goals.filter(g => g.team === 'ptech' && g.scorerType === 'unknown').length;
+      const detailedFor = ptechOwnGoals + ownGoalsForPtech + unknownGoalsForPtech;
+
+      const oppGoals = goals.filter(g => g.team === 'opponent').length;
+      const gFor = Number(match.goalsFor || 0);
+      const gAg = Number(match.goalsAgainst || 0);
+
+      const hasDetailedGoals = goals.length > 0;
+      const mismatchFor = hasDetailedGoals && detailedFor !== gFor;
+      const mismatchAgainst = hasDetailedGoals && oppGoals !== gAg;
+
+      return {
+        hasMismatch: mismatchFor || mismatchAgainst,
+        mismatchFor,
+        mismatchAgainst,
+        detailedFor,
+        gFor,
+        oppGoals,
+        gAg
+      };
+    }
+
+    function filterMatches(db, filters) {
+      return (db.matches || []).filter(m => {
+        if (filters.seasonId && filters.seasonId !== 'all' && m.seasonId !== filters.seasonId) return false;
+        if (filters.championshipId && filters.championshipId !== 'all' && m.championshipId !== filters.championshipId) return false;
+        if (filters.courseId && filters.courseId !== 'all' && m.courseId !== filters.courseId) return false;
+        if (filters.classroomId && filters.classroomId !== 'all' && m.classroomId !== filters.classroomId) return false;
+
+        if (filters.month && filters.month !== 'all') {
+          const mMonth = (m.date || '').split('-')[1];
+          if (mMonth !== filters.month) return false;
+        }
+
+        if (filters.startDate && (!m.date || m.date < filters.startDate)) return false;
+        if (filters.endDate && (!m.date || m.date > filters.endDate)) return false;
+
+        if (filters.timeMode && filters.timeMode !== 'all') {
+          if (filters.timeMode === 'exact') {
+            if (!filters.exactTime || m.startTime !== filters.exactTime) return false;
+          } else if (filters.timeMode === 'custom') {
+            if (!m.startTime) return false;
+            if (filters.startTimeRange && m.startTime < filters.startTimeRange) return false;
+            if (filters.endTimeRange && m.startTime > filters.endTimeRange) return false;
+          } else {
+            const p = getPeriodFromTime(m.startTime);
+            if (p !== filters.timeMode) return false;
+          }
+        }
+
+        return true;
+      });
+    }
+
+    function computeAnalytics(db, filteredMatches) {
+      const finished = filteredMatches
+        .filter(m => m.status === 'finished')
+        .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.startTime || '').localeCompare(b.startTime || ''));
+
+      let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
+      let currentStreak = 0, bestStreak = 0;
+      let biggestWin = null;
+      let biggestLoss = null;
+
+      const byMonth = {};
+      const byChampionship = {};
+      const byCourse = {};
+      const byClassroom = {};
+
+      const playerStats = {};
+      (db.players || []).forEach(p => {
+        playerStats[p.id] = {
+          player: p,
+          played: 0,
+          starts: 0,
+          subsEntered: 0,
+          captainGames: 0,
+          goals: 0,
+          assists: 0,
+          goalParticipations: 0,
+          yellowCards: 0,
+          redCards: 0,
+          wins: 0,
+          draws: 0,
+          losses: 0,
+          bySeason: {},
+          byChampionship: {},
+          byMonth: {},
+          byCourse: {},
+          byClassroom: {},
+          matchHistory: []
+        };
+      });
+
+      const ensurePlayerSubBucket = (obj, key, label) => {
+        if (!obj[key]) obj[key] = { key, label, played: 0, goals: 0, assists: 0, wins: 0, draws: 0, losses: 0 };
+        return obj[key];
+      };
+
+      finished.forEach(m => {
+        const outcome = getMatchOutcome(m);
+        const gf = Number(m.goalsFor || 0);
+        const ga = Number(m.goalsAgainst || 0);
+        goalsFor += gf;
+        goalsAgainst += ga;
+
+        if (outcome === 'W') {
+          wins++;
+          currentStreak++;
+          if (currentStreak > bestStreak) bestStreak = currentStreak;
+          const diff = gf - ga;
+          if (!biggestWin || diff > biggestWin.diff) biggestWin = { diff, match: m };
+        } else if (outcome === 'D') {
+          draws++;
+          currentStreak = 0;
+        } else {
+          losses++;
+          currentStreak = 0;
+          const diff = ga - gf;
+          if (!biggestLoss || diff > biggestLoss.diff) biggestLoss = { diff, match: m };
+        }
+
+        const ym = (m.date || '').slice(0, 7) || 'Sem data';
+        if (!byMonth[ym]) {
+          byMonth[ym] = { key: ym, label: ym, goalsFor: 0, goalsAgainst: 0, wins: 0, matches: 0 };
+        }
+        byMonth[ym].goalsFor += gf;
+        byMonth[ym].goalsAgainst += ga;
+        byMonth[ym].matches += 1;
+        if (outcome === 'W') byMonth[ym].wins += 1;
+
+        const cId = m.championshipId || 'none';
+        const cObj = (db.championships || []).find(c => c.id === cId);
+        const cName = cObj ? cObj.name : 'Sem campeonato';
+        if (!byChampionship[cId]) {
+          byChampionship[cId] = { id: cId, name: cName, played: 0, wins: 0, draws: 0, losses: 0, gf: 0, ga: 0, scorers: {}, assisters: {} };
+        }
+        byChampionship[cId].played += 1;
+        byChampionship[cId].gf += gf;
+        byChampionship[cId].ga += ga;
+        if (outcome === 'W') byChampionship[cId].wins += 1;
+        else if (outcome === 'D') byChampionship[cId].draws += 1;
+        else byChampionship[cId].losses += 1;
+
+        if (m.courseId) {
+          const crs = (db.courses || []).find(c => c.id === m.courseId);
+          if (!byCourse[m.courseId]) {
+            byCourse[m.courseId] = { id: m.courseId, name: crs ? crs.name : 'Curso removido', played: 0, wins: 0, draws: 0, losses: 0, gf: 0, ga: 0 };
+          }
+          byCourse[m.courseId].played += 1;
+          byCourse[m.courseId].gf += gf;
+          byCourse[m.courseId].ga += ga;
+          if (outcome === 'W') byCourse[m.courseId].wins += 1;
+          else if (outcome === 'D') byCourse[m.courseId].draws += 1;
+          else byCourse[m.courseId].losses += 1;
+        }
+        if (m.classroomId) {
+          const cls = (db.classrooms || []).find(c => c.id === m.classroomId);
+          if (!byClassroom[m.classroomId]) {
+            byClassroom[m.classroomId] = { id: m.classroomId, name: cls ? cls.name : m.opponentName, courseId: m.courseId, played: 0, wins: 0, draws: 0, losses: 0, gf: 0, ga: 0 };
+          }
+          byClassroom[m.classroomId].played += 1;
+          byClassroom[m.classroomId].gf += gf;
+          byClassroom[m.classroomId].ga += ga;
+          if (outcome === 'W') byClassroom[m.classroomId].wins += 1;
+          else if (outcome === 'D') byClassroom[m.classroomId].draws += 1;
+          else byClassroom[m.classroomId].losses += 1;
+        }
+
+        const matchGoalsByPlayer = {};
+        const matchAssistsByPlayer = {};
+
+        (m.goals || []).forEach(g => {
+          if (g.team === 'ptech' && g.scorerType === 'player' && g.playerId && playerStats[g.playerId]) {
+            matchGoalsByPlayer[g.playerId] = (matchGoalsByPlayer[g.playerId] || 0) + 1;
+            byChampionship[cId].scorers[g.playerId] = (byChampionship[cId].scorers[g.playerId] || 0) + 1;
+          }
+          if (g.team === 'ptech' && g.assistPlayerId && playerStats[g.assistPlayerId]) {
+            matchAssistsByPlayer[g.assistPlayerId] = (matchAssistsByPlayer[g.assistPlayerId] || 0) + 1;
+            byChampionship[cId].assisters[g.assistPlayerId] = (byChampionship[cId].assisters[g.assistPlayerId] || 0) + 1;
+          }
+        });
+
+        const matchCardsByPlayer = {};
+        (m.cards || []).forEach(cd => {
+          if (cd.playerId && playerStats[cd.playerId]) {
+            if (!matchCardsByPlayer[cd.playerId]) matchCardsByPlayer[cd.playerId] = { yellow: 0, red: 0 };
+            if (cd.type === 'yellow') {
+              matchCardsByPlayer[cd.playerId].yellow += 1;
+              playerStats[cd.playerId].yellowCards += 1;
+            } else if (cd.type === 'red') {
+              matchCardsByPlayer[cd.playerId].red += 1;
+              playerStats[cd.playerId].redCards += 1;
+            }
+          }
+        });
+
+        Object.keys(playerStats).forEach(pid => {
+          const ps = playerStats[pid];
+          const participated = didPlayerParticipate(m, pid);
+          const gCount = matchGoalsByPlayer[pid] || 0;
+          const aCount = matchAssistsByPlayer[pid] || 0;
+          const cObjCards = matchCardsByPlayer[pid] || { yellow: 0, red: 0 };
+
+          if (participated) {
+            ps.played += 1;
+            const lEntry = (m.lineup || []).find(l => l.playerId === pid);
+            if (lEntry && lEntry.role === 'starter' && lEntry.enteredField !== false) ps.starts += 1;
+            else ps.subsEntered += 1;
+            if (lEntry && lEntry.isCaptain) ps.captainGames += 1;
+
+            if (outcome === 'W') ps.wins += 1;
+            else if (outcome === 'D') ps.draws += 1;
+            else ps.losses += 1;
+
+            const sObj = (db.seasons || []).find(s => s.id === m.seasonId);
+            const sb = ensurePlayerSubBucket(ps.bySeason, m.seasonId || 'none', sObj ? sObj.name : 'Sem temporada');
+            sb.played += 1;
+            if (outcome === 'W') sb.wins += 1; else if (outcome === 'D') sb.draws += 1; else sb.losses += 1;
+
+            const cb = ensurePlayerSubBucket(ps.byChampionship, cId, cName);
+            cb.played += 1;
+            if (outcome === 'W') cb.wins += 1; else if (outcome === 'D') cb.draws += 1; else cb.losses += 1;
+
+            const mb = ensurePlayerSubBucket(ps.byMonth, ym, ym);
+            mb.played += 1;
+            if (outcome === 'W') mb.wins += 1; else if (outcome === 'D') mb.draws += 1; else mb.losses += 1;
+
+            if (m.courseId) {
+              const crs = (db.courses || []).find(c => c.id === m.courseId);
+              const crb = ensurePlayerSubBucket(ps.byCourse, m.courseId, crs ? crs.name : 'Curso');
+              crb.played += 1;
+              if (outcome === 'W') crb.wins += 1; else if (outcome === 'D') crb.draws += 1; else crb.losses += 1;
+            }
+            if (m.classroomId) {
+              const cls = (db.classrooms || []).find(c => c.id === m.classroomId);
+              const clb = ensurePlayerSubBucket(ps.byClassroom, m.classroomId, cls ? cls.name : m.opponentName);
+              clb.played += 1;
+              if (outcome === 'W') clb.wins += 1; else if (outcome === 'D') clb.draws += 1; else clb.losses += 1;
+            }
+
+            ps.matchHistory.push({
+              match: m,
+              participated: true,
+              goals: gCount,
+              assists: aCount,
+              cards: cObjCards,
+              outcome
+            });
+          }
+
+          if (gCount > 0 || aCount > 0 || participated) {
+            ps.goals += gCount;
+            ps.assists += aCount;
+            ps.goalParticipations = ps.goals + ps.assists;
+
+            if (participated) {
+              const sObj = (db.seasons || []).find(s => s.id === m.seasonId);
+              const sb = ensurePlayerSubBucket(ps.bySeason, m.seasonId || 'none', sObj ? sObj.name : 'Sem temporada');
+              sb.goals += gCount; sb.assists += aCount;
+
+              const cb = ensurePlayerSubBucket(ps.byChampionship, cId, cName);
+              cb.goals += gCount; cb.assists += aCount;
+
+              const mb = ensurePlayerSubBucket(ps.byMonth, ym, ym);
+              mb.goals += gCount; mb.assists += aCount;
+
+              if (m.courseId) {
+                const crs = (db.courses || []).find(c => c.id === m.courseId);
+                const crb = ensurePlayerSubBucket(ps.byCourse, m.courseId, crs ? crs.name : 'Curso');
+                crb.goals += gCount; crb.assists += aCount;
+              }
+              if (m.classroomId) {
+                const cls = (db.classrooms || []).find(c => c.id === m.classroomId);
+                const clb = ensurePlayerSubBucket(ps.byClassroom, m.classroomId, cls ? cls.name : m.opponentName);
+                clb.goals += gCount; clb.assists += aCount;
+              }
+            }
+          }
+        });
+      });
+
+      const totalFinished = finished.length;
+      const points = wins * 3 + draws;
+      const maxPoints = totalFinished * 3;
+      const utilization = maxPoints > 0 ? ((points / maxPoints) * 100).toFixed(1) : '0.0';
+      const goalDiff = goalsFor - goalsAgainst;
+      const goalsPerMatch = totalFinished > 0 ? (goalsFor / totalFinished).toFixed(2) : '0.00';
+
+      const playersList = Object.values(playerStats).map(ps => ({
+        ...ps,
+        goalAvg: ps.played > 0 ? (ps.goals / ps.played) : 0,
+        assistAvg: ps.played > 0 ? (ps.assists / ps.played) : 0,
+        participationAvg: ps.played > 0 ? (ps.goalParticipations / ps.played) : 0,
+        winRate: ps.played > 0 ? (((ps.wins * 3 + ps.draws) / (ps.played * 3)) * 100) : 0
+      }));
+
+      const maxGoals = playersList.reduce((mx, p) => Math.max(mx, p.goals), 0);
+      const topScorers = maxGoals > 0 ? playersList.filter(p => p.goals === maxGoals) : [];
+
+      const maxAssists = playersList.reduce((mx, p) => Math.max(mx, p.assists), 0);
+      const topAssisters = maxAssists > 0 ? playersList.filter(p => p.assists === maxAssists) : [];
+
+      const lastMatch = finished.length > 0 ? finished[finished.length - 1] : null;
+      const upcomingMatches = (db.matches || [])
+        .filter(m => m.status === 'scheduled' || m.status === 'in_progress')
+        .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.startTime || '').localeCompare(b.startTime || ''));
+
+      return {
+        finishedMatches: finished,
+        totalFinished,
+        wins,
+        draws,
+        losses,
+        points,
+        utilization,
+        goalsFor,
+        goalsAgainst,
+        goalDiff,
+        goalsPerMatch,
+        bestStreak,
+        biggestWin,
+        biggestLoss,
+        topScorers,
+        topAssisters,
+        lastMatch,
+        upcomingMatches,
+        playersList,
+        byMonth: Object.values(byMonth).sort((a, b) => a.key.localeCompare(b.key)),
+        byChampionship: Object.values(byChampionship),
+        byCourse: Object.values(byCourse),
+        byClassroom: Object.values(byClassroom)
+      };
+    }
+
+    function compressImageFile(file, maxWidth = 960, quality = 0.78) {
+      return new Promise((resolve, reject) => {
+        if (!file || !file.type.startsWith('image/')) {
+          reject(new Error('Selecione um arquivo de imagem válido (JPG, PNG, WEBP).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = ev => {
+          const img = new Image();
+          img.onload = () => {
+            const scale = Math.min(1, maxWidth / img.width);
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.onerror = () => reject(new Error('Falha ao processar imagem.'));
+          img.src = ev.target.result;
+        };
+        reader.onerror = () => reject(new Error('Falha ao ler arquivo.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function downloadCSV(filename, headers, rows) {
+      const escapeCell = v => {
+        const s = v === null || v === undefined ? '' : String(v);
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+      const csvContent = [
+        headers.map(escapeCell).join(';'),
+        ...rows.map(r => r.map(escapeCell).join(';'))
+      ].join('\n');
+      const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function downloadJSONBackup(db) {
+      const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `backup-3ptech-fc-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    /**
+     * =========================================================================
+     * ESTADO DA APLICAÇÃO E CONTROLE DE ACESSO (PÚBLICO + LOGIN ESCONDIDO)
+     * =========================================================================
+     */
+    const state = {
+      db: loadLocalDB(),
+      currentUser: null, // null = visitante público navegando livremente
+      adminLoginModalOpen: false, // Aberto ao clicar no botão escondido ou Ctrl+Shift+L
+      activeNav: 'dashboard',
+      mobileMenuOpen: false,
+      globalSearch: '',
+      selectedMatchId: null,
+      selectedPlayerId: null,
+      lightboxPhotoId: null,
+      opponentFilterCourse: 'all',
+      opponentFilterClassroom: 'all',
+      filters: {
+        seasonId: 'all',
+        championshipId: 'all',
+        courseId: 'all',
+        classroomId: 'all',
+        month: 'all',
+        startDate: '',
+        endDate: '',
+        timeMode: 'all',
+        startTimeRange: '',
+        endTimeRange: '',
+        exactTime: ''
+      },
+      showPassword: false,
+      authMessage: null,
+      toast: null,
+      matchFormModal: { open: false, editId: null, draft: null },
+      playerFormModal: { open: false, editId: null, draft: null },
+      seasonFormModal: { open: false, editId: null, draft: null },
+      championshipFormModal: { open: false, editId: null, draft: null },
+      photoUploadModal: { open: false, draft: null },
+      userFormModal: { open: false, draft: null }
+    };
+
+    let chartsInstances = [];
+
+    function destroyCharts() {
+      chartsInstances.forEach(c => {
+        try { c.destroy(); } catch (e) {}
+      });
+      chartsInstances = [];
+    }
+
+    function showToast(message, type = 'success') {
+      state.toast = { message, type };
+      renderToastOnly();
+      setTimeout(() => {
+        if (state.toast && state.toast.message === message) {
+          state.toast = null;
+          renderToastOnly();
+        }
+      }, 3800);
+    }
+
+    function renderToastOnly() {
+      const el = document.getElementById('toast-container');
+      if (!el) return;
+      if (!state.toast) {
+        el.innerHTML = '';
+        return;
+      }
+      const isErr = state.toast.type === 'error';
+      el.innerHTML = `
+        <div class="fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-center gap-2.5 ${
+          isErr ? 'bg-red-950 text-red-100 border-red-700' : 'bg-navy-950 text-white border-blue-500/40'
+        }">
+          <span class="w-2.5 h-2.5 rounded-full ${isErr ? 'bg-red-400' : 'bg-blue-400'}"></span>
+          <span>${esc(state.toast.message)}</span>
+        </div>
+      `;
+    }
+
+    function isAdmin() {
+      return state.currentUser && state.currentUser.role === 'admin';
+    }
+
+    function canMutate() {
+      if (!isAdmin()) {
+        showToast('Acesso restrito ao administrador. Faça login com as credenciais de admin.', 'error');
+        return false;
+      }
+      return true;
+    }
+
+    function restoreSession() {
+      try {
+        const rawLocal = localStorage.getItem(SESSION_LOCAL_KEY);
+        const rawTemp = sessionStorage.getItem(SESSION_TEMP_KEY);
+        const sess = JSON.parse(rawLocal || rawTemp || 'null');
+        if (!sess || !sess.userId || !sess.expiresAt) return;
+        if (Date.now() > sess.expiresAt) {
+          localStorage.removeItem(SESSION_LOCAL_KEY);
+          sessionStorage.removeItem(SESSION_TEMP_KEY);
+          return;
+        }
+        const usr = (state.db.users || []).find(u => u.id === sess.userId && u.active !== false);
+        if (usr && usr.role === 'admin') {
+          state.currentUser = { id: usr.id, name: usr.name, email: usr.email, role: usr.role };
+        }
+      } catch (e) {}
+    }
+
+    function createSession(user, rememberMe) {
+      const payload = {
+        userId: user.id,
+        role: user.role,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + (rememberMe ? 1000 * 60 * 60 * 24 * 14 : 1000 * 60 * 60 * 8)
+      };
+      if (rememberMe) {
+        localStorage.setItem(SESSION_LOCAL_KEY, JSON.stringify(payload));
+        sessionStorage.removeItem(SESSION_TEMP_KEY);
+      } else {
+        sessionStorage.setItem(SESSION_TEMP_KEY, JSON.stringify(payload));
+        localStorage.removeItem(SESSION_LOCAL_KEY);
+      }
+      state.currentUser = { id: user.id, name: user.name, email: user.email, role: user.role };
+    }
+
+    function logoutUser() {
+      localStorage.removeItem(SESSION_LOCAL_KEY);
+      sessionStorage.removeItem(SESSION_TEMP_KEY);
+      state.currentUser = null;
+      state.mobileMenuOpen = false;
+      if (state.activeNav === 'users') state.activeNav = 'dashboard';
+      render();
+      showToast('Você saiu do modo Administrador. Navegação pública ativa.');
+    }
+
+    function openHiddenAdminLogin() {
+      if (isAdmin()) {
+        showToast('Você já está logado como Administrador.');
+        return;
+      }
+      state.authMessage = null;
+      state.adminLoginModalOpen = true;
+      renderModalContainer();
+    }
+
+    function closeHiddenAdminLogin() {
+      state.adminLoginModalOpen = false;
+      state.authMessage = null;
+      renderModalContainer();
+    }
+
+    function togglePasswordVisibility() {
+      state.showPassword = !state.showPassword;
+      renderModalContainer();
+    }
+
+    function resetFilters() {
+      state.filters = {
+        seasonId: 'all',
+        championshipId: 'all',
+        courseId: 'all',
+        classroomId: 'all',
+        month: 'all',
+        startDate: '',
+        endDate: '',
+        timeMode: 'all',
+        startTimeRange: '',
+        endTimeRange: '',
+        exactTime: ''
+      };
+      render();
+      showToast('Todos os filtros foram redefinidos.');
+    }
+
+    function renderCrestSVG(size = 44) {
+      return `
+        <img
+          src="logo.png"
+          alt="Escudo 3º P-Tech FC"
+          style="width: ${size}px; height: ${size}px;"
+          class="object-contain shrink-0 rounded-full"
+        />
+      `;
+    }
+
+    /**
+     * =========================================================================
+     * BARRA DE FILTROS GERAIS COMBINÁVEIS
+     * =========================================================================
+     */
+    function renderGlobalFiltersBar() {
+      const f = state.filters;
+      const classroomsForCourse = f.courseId && f.courseId !== 'all'
+        ? (state.db.classrooms || []).filter(c => c.courseId === f.courseId)
+        : (state.db.classrooms || []);
+
+      const hasActiveFilter =
+        f.seasonId !== 'all' ||
+        f.championshipId !== 'all' ||
+        f.courseId !== 'all' ||
+        f.classroomId !== 'all' ||
+        f.month !== 'all' ||
+        f.startDate !== '' ||
+        f.endDate !== '' ||
+        f.timeMode !== 'all';
+
+      return `
+        <div class="card-sport p-4 mb-6 no-print">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold uppercase tracking-wider text-navy-900">Filtros Dinâmicos</span>
+              ${
+                hasActiveFilter
+                  ? `<span class="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-blue-100 text-blue-700">Filtros ativos</span>`
+                  : `<span class="text-xs text-slate-400">Exibindo todo o histórico</span>`
+              }
+            </div>
+            ${
+              hasActiveFilter
+                ? `<button type="button" onclick="resetFilters()" class="text-xs font-semibold text-red-600 hover:text-red-800 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 transition">
+                    Limpar todos os filtros
+                  </button>`
+                : ''
+            }
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3">
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Temporada</label>
+              <select onchange="updateFilter('seasonId', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.seasonId === 'all' ? 'selected' : ''}>Todas as temporadas</option>
+                ${(state.db.seasons || []).map(s => `<option value="${esc(s.id)}" ${f.seasonId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Campeonato</label>
+              <select onchange="updateFilter('championshipId', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.championshipId === 'all' ? 'selected' : ''}>Todos os campeonatos</option>
+                ${(state.db.championships || []).map(c => `<option value="${esc(c.id)}" ${f.championshipId === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Adversário: Curso</label>
+              <select onchange="updateFilter('courseId', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.courseId === 'all' ? 'selected' : ''}>Todos os cursos</option>
+                ${(state.db.courses || []).map(cr => `<option value="${esc(cr.id)}" ${f.courseId === cr.id ? 'selected' : ''}>${esc(cr.name)}</option>`).join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Adversário: Sala</label>
+              <select onchange="updateFilter('classroomId', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.classroomId === 'all' ? 'selected' : ''}>Todas as salas</option>
+                ${classroomsForCourse.map(cl => `<option value="${esc(cl.id)}" ${f.classroomId === cl.id ? 'selected' : ''}>${esc(cl.name)}</option>`).join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Mês</label>
+              <select onchange="updateFilter('month', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.month === 'all' ? 'selected' : ''}>Todos os meses</option>
+                <option value="01" ${f.month === '01' ? 'selected' : ''}>Janeiro</option>
+                <option value="02" ${f.month === '02' ? 'selected' : ''}>Fevereiro</option>
+                <option value="03" ${f.month === '03' ? 'selected' : ''}>Março</option>
+                <option value="04" ${f.month === '04' ? 'selected' : ''}>Abril</option>
+                <option value="05" ${f.month === '05' ? 'selected' : ''}>Maio</option>
+                <option value="06" ${f.month === '06' ? 'selected' : ''}>Junho</option>
+                <option value="07" ${f.month === '07' ? 'selected' : ''}>Julho</option>
+                <option value="08" ${f.month === '08' ? 'selected' : ''}>Agosto</option>
+                <option value="09" ${f.month === '09' ? 'selected' : ''}>Setembro</option>
+                <option value="10" ${f.month === '10' ? 'selected' : ''}>Outubro</option>
+                <option value="11" ${f.month === '11' ? 'selected' : ''}>Novembro</option>
+                <option value="12" ${f.month === '12' ? 'selected' : ''}>Dezembro</option>
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Horário / Turno</label>
+              <select onchange="updateFilter('timeMode', this.value)" class="w-full px-2.5 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500">
+                <option value="all" ${f.timeMode === 'all' ? 'selected' : ''}>Todos os horários</option>
+                <option value="morning" ${f.timeMode === 'morning' ? 'selected' : ''}>Manhã</option>
+                <option value="afternoon" ${f.timeMode === 'afternoon' ? 'selected' : ''}>Tarde</option>
+                <option value="night" ${f.timeMode === 'night' ? 'selected' : ''}>Noite</option>
+                <option value="custom" ${f.timeMode === 'custom' ? 'selected' : ''}>Faixa personalizada</option>
+                <option value="exact" ${f.timeMode === 'exact' ? 'selected' : ''}>Horário específico</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-4 text-xs">
+            <div class="flex items-center gap-2">
+              <span class="text-slate-500 font-medium">Data inicial:</span>
+              <input type="date" value="${esc(f.startDate)}" onchange="updateFilter('startDate', this.value)" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50" />
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-slate-500 font-medium">Data final:</span>
+              <input type="date" value="${esc(f.endDate)}" onchange="updateFilter('endDate', this.value)" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50" />
+            </div>
+            ${
+              f.timeMode === 'custom'
+                ? `
+              <div class="flex items-center gap-2">
+                <span class="text-slate-500 font-medium">Das:</span>
+                <input type="time" value="${esc(f.startTimeRange)}" onchange="updateFilter('startTimeRange', this.value)" class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50" />
+                <span class="text-slate-500 font-medium">Às:</span>
+                <input type="time" value="${esc(f.endTimeRange)}" onchange="updateFilter('endTimeRange', this.value)" class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50" />
+              </div>
+            `
+                : ''
+            }
+            ${
+              f.timeMode === 'exact'
+                ? `
+              <div class="flex items-center gap-2">
+                <span class="text-slate-500 font-medium">Hora exata:</span>
+                <input type="time" value="${esc(f.exactTime)}" onchange="updateFilter('exactTime', this.value)" class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50" />
+              </div>
+            `
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    function updateFilter(key, val) {
+      state.filters[key] = val;
+      if (key === 'courseId') {
+        state.filters.classroomId = 'all';
+      }
+      render();
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 1: DASHBOARD — PAINEL PRINCIPAL
+     * =========================================================================
+     */
+    function renderDashboard(stats) {
+      const scorersNames = stats.topScorers.length
+        ? stats.topScorers.map(x => `${x.player.jerseyName || x.player.fullName} (${x.goals})`).join(', ')
+        : 'Sem registros';
+      const assistersNames = stats.topAssisters.length
+        ? stats.topAssisters.map(x => `${x.player.jerseyName || x.player.fullName} (${x.assists})`).join(', ')
+        : 'Sem registros';
+
+      const kpiCards = [
+        { label: 'Partidas Finalizadas', value: stats.totalFinished, sub: `Total cad.: ${state.db.matches.length}` },
+        { label: 'Vitórias', value: stats.wins, sub: `${stats.draws}E • ${stats.losses}D`, highlight: 'text-emerald-600' },
+        { label: 'Empates', value: stats.draws, sub: 'Jogos finalizados' },
+        { label: 'Derrotas', value: stats.losses, sub: 'Jogos finalizados', highlight: 'text-red-600' },
+        { label: 'Aproveitamento', value: `${stats.utilization}%`, sub: `${stats.points} pts conquistados`, highlight: 'text-blue-600' },
+        { label: 'Gols Marcados', value: stats.goalsFor, sub: `Média: ${stats.goalsPerMatch} / jogo` },
+        { label: 'Gols Sofridos', value: stats.goalsAgainst, sub: `Saldo: ${stats.goalDiff >= 0 ? '+' : ''}${stats.goalDiff}` },
+        { label: 'Saldo de Gols', value: `${stats.goalDiff >= 0 ? '+' : ''}${stats.goalDiff}`, sub: `${stats.goalsFor} pró vs ${stats.goalsAgainst} contra` },
+        { label: 'Artilheiro Histórico', value: scorersNames, sub: 'Gols próprios registrados', smallVal: stats.topScorers.length > 0 },
+        { label: 'Mais Assistências', value: assistersNames, sub: 'Passes para gol', smallVal: stats.topAssisters.length > 0 },
+        { label: 'Melhor Sequência', value: `${stats.bestStreak}V`, sub: 'Vitórias consecutivas' },
+        {
+          label: 'Maior Vitória / Derrota',
+          value: `${stats.biggestWin ? `+${stats.biggestWin.diff}` : '-'} / ${stats.biggestLoss ? `-${stats.biggestLoss.diff}` : '-'}`,
+          sub: stats.biggestWin ? `vs ${stats.biggestWin.match.opponentName}` : 'Sem jogos ainda'
+        }
+      ];
+
+      const lastFive = stats.finishedMatches.slice(-5).reverse();
+
+      return `
+        ${renderGlobalFiltersBar()}
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3.5 mb-6">
+          ${kpiCards.map(k => `
+            <div class="card-sport p-4">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">${esc(k.label)}</div>
+              <div class="${k.smallVal ? 'text-base sm:text-lg' : 'text-2xl'} font-extrabold mt-1.5 ${k.highlight || 'text-navy-950'} truncate" title="${esc(String(k.value))}">
+                ${esc(String(k.value))}
+              </div>
+              <div class="text-xs text-slate-400 mt-1 truncate">${esc(k.sub)}</div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Vitórias, Empates e Derrotas</h3>
+            <div class="h-56 relative">
+              <canvas id="chart-wdl"></canvas>
+            </div>
+          </div>
+          <div class="card-sport p-5 lg:col-span-2">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Evolução dos Gols por Mês</h3>
+            <div class="h-56 relative">
+              <canvas id="chart-monthly-goals"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Ranking de Artilheiros</h3>
+            ${renderMiniLeaderboard(stats.playersList, 'goals', 'gols')}
+          </div>
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Ranking de Assistências</h3>
+            ${renderMiniLeaderboard(stats.playersList, 'assists', 'assist.')}
+          </div>
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Desempenho por Campeonato</h3>
+            ${
+              stats.byChampionship.length === 0
+                ? `<p class="text-xs text-slate-400 py-6 text-center">Nenhum campeonato com partidas finalizadas no filtro atual.</p>`
+                : `<div class="space-y-2.5">
+                    ${stats.byChampionship.map(c => {
+                      const pts = c.wins * 3 + c.draws;
+                      const apr = c.played > 0 ? ((pts / (c.played * 3)) * 100).toFixed(0) : 0;
+                      return `
+                        <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between gap-2">
+                          <div>
+                            <div class="text-xs font-bold text-navy-950">${esc(c.name)}</div>
+                            <div class="text-[11px] text-slate-500">${c.played}J • ${c.wins}V ${c.draws}E ${c.losses}D • ${c.gf}:${c.ga} gols</div>
+                          </div>
+                          <span class="px-2.5 py-1 rounded-lg text-xs font-bold bg-blue-100 text-blue-700">${apr}%</span>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>`
+            }
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card-sport p-5">
+            <div class="flex items-center justify-between mb-3">
+              <h3 class="text-sm font-bold text-navy-950">Últimos Resultados</h3>
+              ${stats.lastMatch ? `<span class="text-xs text-slate-500">Último adversário: <b>${esc(stats.lastMatch.opponentName)}</b></span>` : ''}
+            </div>
+            ${
+              lastFive.length === 0
+                ? `<p class="text-xs text-slate-400 py-6 text-center">Nenhuma partida finalizada registrada ainda.</p>`
+                : `<div class="divide-y divide-slate-100">
+                    ${lastFive.map(m => {
+                      const out = getMatchOutcome(m);
+                      const badge = out === 'W' ? 'bg-emerald-100 text-emerald-700' : out === 'D' ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-700';
+                      const label = out === 'W' ? 'VITÓRIA' : out === 'D' ? 'EMPATE' : 'DERROTA';
+                      return `
+                        <div onclick="openMatchDetail('${esc(m.id)}')" class="py-3 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition">
+                          <div>
+                            <div class="text-xs font-bold text-navy-950">3º P-Tech FC ${m.goalsFor} x ${m.goalsAgainst} ${esc(m.opponentName)}</div>
+                            <div class="text-[11px] text-slate-500">${formatDateBR(m.date)} ${m.startTime ? '• ' + esc(m.startTime) : ''}</div>
+                          </div>
+                          <span class="px-2.5 py-1 rounded-full text-[10px] font-bold ${badge}">${label}</span>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>`
+            }
+          </div>
+
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Próximas Partidas / Em Andamento</h3>
+            ${
+              stats.upcomingMatches.length === 0
+                ? `<p class="text-xs text-slate-400 py-6 text-center">Nenhuma partida agendada ou em andamento no momento.</p>`
+                : `<div class="divide-y divide-slate-100">
+                    ${stats.upcomingMatches.map(m => `
+                      <div onclick="openMatchDetail('${esc(m.id)}')" class="py-3 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition">
+                        <div>
+                          <div class="text-xs font-bold text-navy-950">3º P-Tech FC vs ${esc(m.opponentName)}</div>
+                          <div class="text-[11px] text-slate-500">${formatDateBR(m.date)} ${m.startTime ? '• ' + esc(m.startTime) : ''} ${m.venue ? '• ' + esc(m.venue) : ''}</div>
+                        </div>
+                        <span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-blue-100 text-blue-700">
+                          ${m.status === 'in_progress' ? 'EM ANDAMENTO' : 'AGENDADA'}
+                        </span>
+                      </div>
+                    `).join('')}
+                  </div>`
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMiniLeaderboard(playersList, field, unit) {
+      const sorted = [...playersList]
+        .filter(p => p[field] > 0)
+        .sort((a, b) => b[field] - a[field] || a.played - b.played)
+        .slice(0, 5);
+
+      if (sorted.length === 0) {
+        return `<p class="text-xs text-slate-400 py-6 text-center">Sem registros no recorte atual.</p>`;
+      }
+      return `
+        <div class="space-y-2">
+          ${sorted.map((item, idx) => `
+            <div onclick="openPlayerDetail('${esc(item.player.id)}')" class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 hover:bg-blue-50/60 cursor-pointer transition">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="w-6 h-6 rounded-full bg-navy-950 text-white text-xs font-bold flex items-center justify-center shrink-0">${idx + 1}</span>
+                <div class="truncate">
+                  <div class="text-xs font-bold text-navy-950 truncate">${esc(item.player.fullName)}</div>
+                  <div class="text-[11px] text-slate-500">#${esc(item.player.number || '-')} • ${item.played} jogo(s)</div>
+                </div>
+              </div>
+              <span class="text-xs font-extrabold text-blue-600 shrink-0">${item[field]} ${unit}</span>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 2: PARTIDAS
+     * =========================================================================
+     */
+    function renderMatchesArea(filteredMatches) {
+      if (state.selectedMatchId) {
+        const m = (state.db.matches || []).find(x => x.id === state.selectedMatchId);
+        if (m) return renderMatchDetailView(m);
+        state.selectedMatchId = null;
+      }
+
+      const sortedMatches = [...filteredMatches].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+      return `
+        ${renderGlobalFiltersBar()}
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Histórico e Documentação de Partidas</h2>
+            <p class="text-xs text-slate-500">${sortedMatches.length} partida(s) encontrada(s) com os filtros atuais</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 no-print">
+            <button type="button" onclick="exportMatchesCSV()" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Exportar CSV
+            </button>
+            ${
+              isAdmin()
+                ? `<button type="button" onclick="openMatchModal(null)" class="px-4 py-2 rounded-xl text-xs font-semibold btn-primary">
+                    + Nova Partida
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          sortedMatches.length === 0
+            ? `<div class="card-sport p-10 text-center">
+                <p class="text-sm font-semibold text-navy-950">Nenhuma partida cadastrada ou compatível com os filtros.</p>
+                <p class="text-xs text-slate-500 mt-1">${isAdmin() ? 'Clique em "+ Nova Partida" para registrar.' : 'Ajuste ou limpe os filtros acima.'}</p>
+              </div>`
+            : `<div class="space-y-3">
+                ${sortedMatches.map(m => {
+                  const disc = checkMatchGoalDiscrepancy(m);
+                  const champ = (state.db.championships || []).find(c => c.id === m.championshipId);
+                  const season = (state.db.seasons || []).find(s => s.id === m.seasonId);
+                  const out = m.status === 'finished' ? getMatchOutcome(m) : null;
+                  const outBadge = out === 'W'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : out === 'D'
+                    ? 'bg-amber-100 text-amber-700'
+                    : out === 'L'
+                    ? 'bg-red-100 text-red-700'
+                    : 'bg-slate-100 text-slate-700';
+                  const statusLabel = {
+                    scheduled: 'Agendada',
+                    in_progress: 'Em andamento',
+                    finished: out === 'W' ? 'Vitória' : out === 'D' ? 'Empate' : 'Derrota',
+                    cancelled: 'Cancelada'
+                  }[m.status] || m.status;
+
+                  return `
+                    <div class="card-sport p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                      <div onclick="openMatchDetail('${esc(m.id)}')" class="cursor-pointer flex-1 min-w-0">
+                        <div class="flex flex-wrap items-center gap-2 mb-1.5">
+                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${outBadge}">${statusLabel}</span>
+                          <span class="text-xs font-medium text-slate-500">${formatDateBR(m.date)} ${m.startTime ? '• ' + esc(m.startTime) : ''}</span>
+                          ${champ ? `<span class="text-xs font-semibold text-blue-600">• ${esc(champ.name)}</span>` : ''}
+                          ${season ? `<span class="text-xs text-slate-400">(${esc(season.name)})</span>` : ''}
+                          ${disc.hasMismatch ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Revisar gols vs placar</span>` : ''}
+                        </div>
+                        <div class="text-base sm:text-lg font-extrabold text-navy-950">
+                          3º P-Tech FC <span class="text-blue-600 mx-1">${m.goalsFor ?? 0} x ${m.goalsAgainst ?? 0}</span> ${esc(m.opponentName)}
+                          ${m.hasPenalties ? `<span class="text-xs font-semibold text-slate-500 ml-1">(Pênaltis: ${m.penaltiesFor} x ${m.penaltiesAgainst})</span>` : ''}
+                        </div>
+                        <div class="text-xs text-slate-500 mt-1">
+                          ${m.phase ? 'Fase: ' + esc(m.phase) + ' • ' : ''}
+                          ${m.venue ? 'Local: ' + esc(m.venue) + ' • ' : ''}
+                          ${m.side === 'home' ? 'Mandante' : m.side === 'away' ? 'Visitante' : ''}
+                        </div>
+                      </div>
+
+                      <div class="flex items-center gap-2 shrink-0 no-print">
+                        <button type="button" onclick="openMatchDetail('${esc(m.id)}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-navy-950 hover:bg-slate-50">
+                          Detalhes
+                        </button>
+                        ${
+                          isAdmin()
+                            ? `<button type="button" onclick="openMatchModal('${esc(m.id)}')" class="px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-700 hover:bg-blue-100">
+                                Editar
+                              </button>
+                              <button type="button" onclick="deleteMatch('${esc(m.id)}')" class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100">
+                                Excluir
+                              </button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
+      `;
+    }
+
+    function openMatchDetail(id) {
+      state.selectedMatchId = id;
+      state.activeNav = 'matches';
+      render();
+    }
+
+    function renderMatchDetailView(m) {
+      const disc = checkMatchGoalDiscrepancy(m);
+      const champ = (state.db.championships || []).find(c => c.id === m.championshipId);
+      const season = (state.db.seasons || []).find(s => s.id === m.seasonId);
+      const course = (state.db.courses || []).find(c => c.id === m.courseId);
+      const classroom = (state.db.classrooms || []).find(c => c.id === m.classroomId);
+
+      const getPlayerName = pid => {
+        const p = (state.db.players || []).find(x => x.id === pid);
+        return p ? `${p.fullName} (#${p.number || '-'})` : 'Jogador não informado';
+      };
+
+      const starters = (m.lineup || []).filter(l => l.role === 'starter');
+      const subs = (m.lineup || []).filter(l => l.role === 'sub');
+
+      const timeline = [];
+      (m.goals || []).forEach(g => {
+        const who = g.scorerType === 'player'
+          ? `Gol de ${getPlayerName(g.playerId)}${g.assistPlayerId ? ` (Assist: ${getPlayerName(g.assistPlayerId)})` : ''}`
+          : g.scorerType === 'own_goal'
+          ? 'Gol contra documentado'
+          : g.scorerType === 'unknown'
+          ? 'Gol (autor desconhecido)'
+          : `Gol do adversário (${esc(m.opponentName)})`;
+        timeline.push({ minute: Number(g.minute || 0), type: 'GOL', text: `${who}${g.goalType ? ' • ' + g.goalType : ''}` });
+      });
+      (m.substitutions || []).forEach(s => {
+        timeline.push({
+          minute: Number(s.minute || 0),
+          type: 'SUBSTITUIÇÃO',
+          text: `Sai: ${getPlayerName(s.outPlayerId)} → Entra: ${getPlayerName(s.inPlayerId)}`
+        });
+      });
+      (m.cards || []).forEach(c => {
+        timeline.push({
+          minute: Number(c.minute || 0),
+          type: c.type === 'red' ? 'CARTÃO VERMELHO' : 'CARTÃO AMARELO',
+          text: `${getPlayerName(c.playerId)}${c.notes ? ' — ' + c.notes : ''}`
+        });
+      });
+      (m.otherEvents || []).forEach(ev => {
+        timeline.push({ minute: Number(ev.minute || 0), type: 'OCORRÊNCIA', text: ev.description });
+      });
+      timeline.sort((a, b) => a.minute - b.minute);
+
+      return `
+        <div class="print-only-header mb-4 border-b pb-3">
+          <h1 class="text-xl font-bold">3º P-Tech FC — Súmula / Relatório de Partida</h1>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5 no-print">
+          <button type="button" onclick="state.selectedMatchId = null; render();" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-navy-950 hover:bg-slate-50">
+            ← Voltar para Partidas
+          </button>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Imprimir Partida
+            </button>
+            ${
+              isAdmin()
+                ? `<button type="button" onclick="openMatchModal('${esc(m.id)}')" class="px-3.5 py-2 rounded-xl btn-primary text-xs font-semibold">
+                    Editar Partida
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          disc.hasMismatch
+            ? `<div class="mb-5 p-4 rounded-xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-900">
+                <b>Aviso de Conferência:</b> Os gols detalhados na súmula (${disc.detailedFor} a favor / ${disc.oppGoals} adversário) diferem do placar final informado (${disc.gFor} x ${disc.gAg}). O placar final foi preservado e nenhum gol fictício foi atribuído.
+              </div>`
+            : ''
+        }
+
+        <div class="card-sport p-6 mb-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 mb-3">
+            <span>${formatDateBR(m.date)} ${m.startTime ? '• Início: ' + esc(m.startTime) : ''} ${m.endTime ? '• Término: ' + esc(m.endTime) : ''}</span>
+            <span>${champ ? esc(champ.name) : 'Sem campeonato'} ${m.phase ? '• ' + esc(m.phase) : ''} ${season ? '• ' + esc(season.name) : ''}</span>
+          </div>
+          <div class="text-center py-3">
+            <div class="text-2xl sm:text-3xl font-extrabold text-navy-950">
+              3º P-Tech FC <span class="text-blue-600 mx-2">${m.goalsFor ?? 0} — ${m.goalsAgainst ?? 0}</span> ${esc(m.opponentName)}
+            </div>
+            ${m.hasPenalties ? `<div class="text-xs font-semibold text-slate-600 mt-1">Decisão por pênaltis: 3º P-Tech FC ${m.penaltiesFor} x ${m.penaltiesAgainst} ${esc(m.opponentName)}</div>` : ''}
+            <div class="text-xs text-slate-500 mt-2">
+              ${course ? 'Curso: ' + esc(course.name) : ''} ${classroom ? '• Sala: ' + esc(classroom.name) : ''} ${m.venue ? '• Local: ' + esc(m.venue) : ''}
+            </div>
+          </div>
+          ${m.notes ? `<div class="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-600"><b>Observações:</b> ${esc(m.notes)}</div>` : ''}
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Titulares (${starters.length})</h3>
+            ${
+              starters.length === 0
+                ? `<p class="text-xs text-slate-400">Nenhum titular registrado.</p>`
+                : `<div class="space-y-2">
+                    ${starters.map(l => `
+                      <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 text-xs">
+                        <span onclick="openPlayerDetail('${esc(l.playerId)}')" class="font-bold text-navy-950 cursor-pointer hover:text-blue-600">
+                          ${getPlayerName(l.playerId)} ${l.isCaptain ? '<span class="ml-1 px-1.5 py-0.5 rounded bg-navy-950 text-white text-[10px]">CAP</span>' : ''}
+                        </span>
+                        <span class="text-slate-500">${esc(l.position || '-')} ${l.enteredField === false ? '• Não entrou' : ''}</span>
+                      </div>
+                    `).join('')}
+                  </div>`
+            }
+          </div>
+
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Reservas (${subs.length})</h3>
+            ${
+              subs.length === 0
+                ? `<p class="text-xs text-slate-400">Nenhum reserva registrado.</p>`
+                : `<div class="space-y-2">
+                    ${subs.map(l => {
+                      const entered = l.enteredField === true || (m.substitutions || []).some(s => s.inPlayerId === l.playerId);
+                      return `
+                        <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 text-xs">
+                          <span onclick="openPlayerDetail('${esc(l.playerId)}')" class="font-bold text-navy-950 cursor-pointer hover:text-blue-600">${getPlayerName(l.playerId)}</span>
+                          <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold ${entered ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}">
+                            ${entered ? 'Entrou em campo' : 'Não entrou (não conta partida)'}
+                          </span>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>`
+            }
+          </div>
+        </div>
+
+        <div class="card-sport p-5">
+          <h3 class="text-sm font-bold text-navy-950 mb-3">Eventos em Ordem Cronológica</h3>
+          ${
+            timeline.length === 0
+              ? `<p class="text-xs text-slate-400">Nenhum evento detalhado registrado nesta partida.</p>`
+              : `<div class="space-y-2">
+                  ${timeline.map(ev => `
+                    <div class="flex items-start gap-3 p-2.5 rounded-lg bg-slate-50 text-xs">
+                      <span class="font-mono font-bold text-blue-600 w-10 shrink-0">${ev.minute}'</span>
+                      <span class="px-2 py-0.5 rounded bg-navy-950 text-white text-[10px] font-bold shrink-0">${esc(ev.type)}</span>
+                      <span class="text-slate-700">${esc(ev.text)}</span>
+                    </div>
+                  `).join('')}
+                </div>`
+          }
+        </div>
+      `;
+    }
+
+    function openMatchModal(editId) {
+      if (!canMutate()) return;
+      const existing = editId ? (state.db.matches || []).find(m => m.id === editId) : null;
+      const draft = existing
+        ? JSON.parse(JSON.stringify(existing))
+        : {
+            id: uid('mt'),
+            date: new Date().toISOString().slice(0, 10),
+            startTime: '18:00',
+            endTime: '',
+            seasonId: state.db.seasons[0]?.id || '',
+            championshipId: state.db.championships[0]?.id || '',
+            phase: '',
+            courseId: state.db.courses[0]?.id || '',
+            classroomId: '',
+            opponentName: '',
+            venue: '',
+            side: 'home',
+            status: 'finished',
+            goalsFor: 0,
+            goalsAgainst: 0,
+            hasPenalties: false,
+            penaltiesFor: 0,
+            penaltiesAgainst: 0,
+            scoreBeforePenaltiesFor: 0,
+            scoreBeforePenaltiesAgainst: 0,
+            lineup: [],
+            substitutions: [],
+            goals: [],
+            cards: [],
+            otherEvents: [],
+            notes: ''
+          };
+      state.matchFormModal = { open: true, editId, draft };
+      renderModalContainer();
+    }
+
+    function closeMatchModal() {
+      state.matchFormModal = { open: false, editId: null, draft: null };
+      renderModalContainer();
+    }
+
+    async function deleteMatch(id) {
+      if (!canMutate()) return;
+      state.db.matches = (state.db.matches || []).filter(m => m.id !== id);
+      if (state.selectedMatchId === id) state.selectedMatchId = null;
+      await saveDB(state.db);
+      render();
+      showToast('Partida excluída e estatísticas recalculadas.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 3: SISTEMA DE JOGADORES
+     * =========================================================================
+     */
+    function renderPlayersArea(stats) {
+      if (state.selectedPlayerId) {
+        const pStat = stats.playersList.find(x => x.player.id === state.selectedPlayerId);
+        if (pStat) return renderPlayerDetailView(pStat);
+        state.selectedPlayerId = null;
+      }
+
+      const q = (state.globalSearch || '').trim().toLowerCase();
+      const players = stats.playersList.filter(item => {
+        if (!q) return true;
+        return (
+          item.player.fullName.toLowerCase().includes(q) ||
+          (item.player.jerseyName || '').toLowerCase().includes(q) ||
+          (item.player.position || '').toLowerCase().includes(q) ||
+          String(item.player.number || '').includes(q)
+        );
+      });
+
+      return `
+        ${renderGlobalFiltersBar()}
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Elenco e Jogadores — 3º P-Tech FC</h2>
+            <p class="text-xs text-slate-500">Estatísticas calculadas apenas em partidas em que o atleta efetivamente participou</p>
+          </div>
+          <div class="flex items-center gap-2 no-print">
+            <button type="button" onclick="exportPlayersCSV(currentComputedStats)" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Exportar CSV
+            </button>
+            ${
+              isAdmin()
+                ? `<button type="button" onclick="openPlayerModal(null)" class="px-4 py-2 rounded-xl text-xs font-semibold btn-primary">
+                    + Cadastrar Jogador
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          players.length === 0
+            ? `<div class="card-sport p-10 text-center">
+                <p class="text-sm font-semibold text-navy-950">Nenhum jogador cadastrado ainda.</p>
+                <p class="text-xs text-slate-500 mt-1">${isAdmin() ? 'Clique em "+ Cadastrar Jogador" para adicionar atletas ao elenco.' : 'Aguardando cadastro de atletas pelo administrador.'}</p>
+              </div>`
+            : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${players.map(item => {
+                  const p = item.player;
+                  return `
+                    <div class="card-sport p-5 flex flex-col justify-between">
+                      <div>
+                        <div class="flex items-center gap-3.5 mb-4">
+                          ${
+                            p.photoData
+                              ? `<img src="${p.photoData}" alt="${esc(p.fullName)}" class="w-14 h-14 rounded-2xl object-cover border border-slate-200 shrink-0" />`
+                              : `<div class="w-14 h-14 rounded-2xl bg-navy-950 text-white font-extrabold text-lg flex items-center justify-center shrink-0">#${esc(p.number || '?')}</div>`
+                          }
+                          <div class="min-w-0 flex-1">
+                            <div class="flex items-center gap-2">
+                              <h3 onclick="openPlayerDetail('${esc(p.id)}')" class="text-sm font-bold text-navy-950 truncate cursor-pointer hover:text-blue-600">${esc(p.fullName)}</h3>
+                            </div>
+                            <div class="text-xs text-slate-500">${esc(p.position || 'Sem posição')} • Camisa: ${esc(p.jerseyName || p.fullName)}</div>
+                            <span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${p.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'}">
+                              ${p.status === 'active' ? 'Ativo' : 'Inativo'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div class="grid grid-cols-4 gap-2 text-center bg-slate-50 p-3 rounded-xl border border-slate-100">
+                          <div>
+                            <div class="text-sm font-extrabold text-navy-950">${item.played}</div>
+                            <div class="text-[10px] text-slate-500">Partidas</div>
+                          </div>
+                          <div>
+                            <div class="text-sm font-extrabold text-blue-600">${item.goals}</div>
+                            <div class="text-[10px] text-slate-500">Gols</div>
+                          </div>
+                          <div>
+                            <div class="text-sm font-extrabold text-navy-950">${item.assists}</div>
+                            <div class="text-[10px] text-slate-500">Assist.</div>
+                          </div>
+                          <div>
+                            <div class="text-sm font-extrabold text-navy-950">${item.goalAvg.toFixed(2)}</div>
+                            <div class="text-[10px] text-slate-500">Méd. Gols</div>
+                          </div>
+                        </div>
+                        <div class="text-[11px] text-slate-500 mt-2.5 flex justify-between">
+                          <span>Participações em gols: <b>${item.goalParticipations}</b></span>
+                          <span>Aproveit.: <b>${item.winRate.toFixed(0)}%</b></span>
+                        </div>
+                      </div>
+
+                      <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 no-print">
+                        <button type="button" onclick="openPlayerDetail('${esc(p.id)}')" class="text-xs font-semibold text-blue-600 hover:underline">
+                          Ver perfil completo →
+                        </button>
+                        ${
+                          isAdmin()
+                            ? `<div class="flex items-center gap-2">
+                                <button type="button" onclick="openPlayerModal('${esc(p.id)}')" class="text-xs font-semibold text-slate-600 hover:text-navy-950">Editar</button>
+                                <button type="button" onclick="deletePlayer('${esc(p.id)}')" class="text-xs font-semibold text-red-600 hover:text-red-800">Excluir</button>
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
+      `;
+    }
+
+    function openPlayerDetail(id) {
+      state.selectedPlayerId = id;
+      state.activeNav = 'players';
+      render();
+    }
+
+    function renderPlayerDetailView(item) {
+      const p = item.player;
+      return `
+        <div class="print-only-header mb-4 border-b pb-3">
+          <h1 class="text-xl font-bold">3º P-Tech FC — Ficha Estatística do Atleta</h1>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5 no-print">
+          <button type="button" onclick="state.selectedPlayerId = null; render();" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-navy-950 hover:bg-slate-50">
+            ← Voltar para Jogadores
+          </button>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Imprimir Ficha
+            </button>
+            ${
+              isAdmin()
+                ? `<button type="button" onclick="openPlayerModal('${esc(p.id)}')" class="px-3.5 py-2 rounded-xl btn-primary text-xs font-semibold">Editar Jogador</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="card-sport p-6 mb-6 flex flex-col sm:flex-row items-center gap-5">
+          ${
+            p.photoData
+              ? `<img src="${p.photoData}" alt="${esc(p.fullName)}" class="w-24 h-24 rounded-2xl object-cover border border-slate-200 shrink-0" />`
+              : `<div class="w-24 h-24 rounded-2xl bg-navy-950 text-white font-extrabold text-2xl flex items-center justify-center shrink-0">#${esc(p.number || '?')}</div>`
+          }
+          <div class="flex-1 text-center sm:text-left">
+            <h2 class="text-2xl font-extrabold text-navy-950">${esc(p.fullName)}</h2>
+            <p class="text-xs text-slate-500 mt-1">
+              Camisa: <b>${esc(p.jerseyName || p.fullName)}</b> • Número: <b>#${esc(p.number || '-')}</b> • Posição: <b>${esc(p.position || '-')}</b> • ${p.status === 'active' ? 'Ativo' : 'Inativo'}
+            </p>
+            ${p.notes ? `<p class="text-xs text-slate-600 mt-2">${esc(p.notes)}</p>` : ''}
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3.5 mb-6">
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Partidas</div><div class="text-xl font-extrabold text-navy-950 mt-1">${item.played}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Gols</div><div class="text-xl font-extrabold text-blue-600 mt-1">${item.goals}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Assistências</div><div class="text-xl font-extrabold text-navy-950 mt-1">${item.assists}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Part. em Gols</div><div class="text-xl font-extrabold text-navy-950 mt-1">${item.goalParticipations}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Média Gols/Jogo</div><div class="text-xl font-extrabold text-navy-950 mt-1">${item.goalAvg.toFixed(2)}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">W / D / L</div><div class="text-lg font-extrabold text-navy-950 mt-1">${item.wins}V ${item.draws}E ${item.losses}D</div></div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Gols por Temporada</h3>
+            <div class="h-52 relative"><canvas id="chart-player-season"></canvas></div>
+          </div>
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Gols por Mês</h3>
+            <div class="h-52 relative"><canvas id="chart-player-month"></canvas></div>
+          </div>
+        </div>
+
+        <div class="card-sport p-5">
+          <h3 class="text-sm font-bold text-navy-950 mb-3">Partidas Disputadas (${item.matchHistory.length})</h3>
+          ${
+            item.matchHistory.length === 0
+              ? `<p class="text-xs text-slate-400 py-4">Nenhuma partida disputada no recorte atual.</p>`
+              : `<div class="overflow-x-auto">
+                  <table class="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr class="border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                        <th class="py-2.5 pr-3">Data</th>
+                        <th class="py-2.5 pr-3">Adversário</th>
+                        <th class="py-2.5 pr-3">Placar</th>
+                        <th class="py-2.5 pr-3">Gols</th>
+                        <th class="py-2.5 pr-3">Assist.</th>
+                        <th class="py-2.5">Cartões</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${item.matchHistory.map(mh => `
+                        <tr onclick="openMatchDetail('${esc(mh.match.id)}')" class="cursor-pointer hover:bg-slate-50">
+                          <td class="py-2.5 pr-3">${formatDateBR(mh.match.date)}</td>
+                          <td class="py-2.5 pr-3 font-semibold text-navy-950">${esc(mh.match.opponentName)}</td>
+                          <td class="py-2.5 pr-3 font-bold">${mh.match.goalsFor} x ${mh.match.goalsAgainst}</td>
+                          <td class="py-2.5 pr-3 font-bold text-blue-600">${mh.goals}</td>
+                          <td class="py-2.5 pr-3">${mh.assists}</td>
+                          <td class="py-2.5">${mh.cards.yellow}A / ${mh.cards.red}V</td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>`
+          }
+        </div>
+      `;
+    }
+
+    function openPlayerModal(editId) {
+      if (!canMutate()) return;
+      const existing = editId ? (state.db.players || []).find(p => p.id === editId) : null;
+      const draft = existing
+        ? JSON.parse(JSON.stringify(existing))
+        : {
+            id: uid('ply'),
+            fullName: '',
+            jerseyName: '',
+            number: '',
+            position: '',
+            photoData: '',
+            joinedAt: new Date().toISOString().slice(0, 10),
+            status: 'active',
+            seasonIds: state.db.seasons.map(s => s.id),
+            notes: ''
+          };
+      state.playerFormModal = { open: true, editId, draft };
+      renderModalContainer();
+    }
+
+    function closePlayerModal() {
+      state.playerFormModal = { open: false, editId: null, draft: null };
+      renderModalContainer();
+    }
+
+    async function deletePlayer(id) {
+      if (!canMutate()) return;
+      state.db.players = (state.db.players || []).filter(p => p.id !== id);
+      if (state.selectedPlayerId === id) state.selectedPlayerId = null;
+      await saveDB(state.db);
+      render();
+      showToast('Jogador removido.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 4: ADVERSÁRIOS — CURSOS E SALAS
+     * =========================================================================
+     */
+    function renderOpponentsArea(stats) {
+      const selCourse = state.opponentFilterCourse;
+      const selClass = state.opponentFilterClassroom;
+
+      const classroomsOfCourse = selCourse !== 'all'
+        ? (state.db.classrooms || []).filter(c => c.courseId === selCourse)
+        : (state.db.classrooms || []);
+
+      const oppMatches = (state.db.matches || []).filter(m => {
+        if (m.status !== 'finished') return false;
+        if (selClass !== 'all') return m.classroomId === selClass;
+        if (selCourse !== 'all') return m.courseId === selCourse;
+        return true;
+      });
+
+      const oppStats = computeAnalytics(state.db, oppMatches);
+
+      return `
+        <div class="card-sport p-5 mb-6">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div>
+              <h2 class="text-lg font-bold text-navy-950">Adversários — Cursos e Salas</h2>
+              <p class="text-xs text-slate-500">Hierarquia dinâmica: cadastre cursos e salas sem alterar o código</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 no-print">
+              <button type="button" onclick="exportOpponentsCSV(oppStats)" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+                Exportar CSV
+              </button>
+              ${
+                isAdmin()
+                  ? `<button type="button" onclick="addCoursePrompt()" class="px-3.5 py-2 rounded-xl btn-primary text-xs font-semibold">+ Novo Curso</button>
+                     <button type="button" onclick="addClassroomPrompt()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-white text-xs font-semibold hover:bg-navy-950">+ Nova Sala</button>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-slate-100">
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Filtrar por Curso</label>
+              <select onchange="state.opponentFilterCourse = this.value; state.opponentFilterClassroom = 'all'; render();" class="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50">
+                <option value="all" ${selCourse === 'all' ? 'selected' : ''}>Todos os cursos</option>
+                ${(state.db.courses || []).map(cr => `<option value="${esc(cr.id)}" ${selCourse === cr.id ? 'selected' : ''}>${esc(cr.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-500 mb-1">Filtrar por Sala</label>
+              <select onchange="state.opponentFilterClassroom = this.value; render();" class="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs bg-slate-50">
+                <option value="all" ${selClass === 'all' ? 'selected' : ''}>Todas as salas</option>
+                ${classroomsOfCourse.map(cl => `<option value="${esc(cl.id)}" ${selClass === cl.id ? 'selected' : ''}>${esc(cl.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="flex items-end">
+              <button type="button" onclick="state.opponentFilterCourse = 'all'; state.opponentFilterClassroom = 'all'; render();" class="px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700">
+                Mostrar todos os adversários
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3.5 mb-6">
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Jogos</div><div class="text-xl font-extrabold text-navy-950 mt-1">${oppStats.totalFinished}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Vitórias</div><div class="text-xl font-extrabold text-emerald-600 mt-1">${oppStats.wins}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Empates</div><div class="text-xl font-extrabold text-navy-950 mt-1">${oppStats.draws}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Derrotas</div><div class="text-xl font-extrabold text-red-600 mt-1">${oppStats.losses}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Saldo Gols</div><div class="text-xl font-extrabold text-navy-950 mt-1">${oppStats.goalDiff >= 0 ? '+' : ''}${oppStats.goalDiff}</div></div>
+          <div class="card-sport p-4"><div class="text-[11px] text-slate-500">Aproveit.</div><div class="text-xl font-extrabold text-blue-600 mt-1">${oppStats.utilization}%</div></div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Cursos Cadastrados</h3>
+            ${
+              (state.db.courses || []).length === 0
+                ? `<p class="text-xs text-slate-400">Nenhum curso cadastrado.</p>`
+                : `<div class="space-y-2.5">
+                    ${(state.db.courses || []).map(cr => {
+                      const cStat = stats.byCourse.find(x => x.id === cr.id) || { played: 0, wins: 0, draws: 0, losses: 0, gf: 0, ga: 0 };
+                      const clsList = (state.db.classrooms || []).filter(cl => cl.courseId === cr.id);
+                      return `
+                        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
+                          <div class="flex items-center justify-between gap-2">
+                            <div>
+                              <div class="text-sm font-bold text-navy-950">${esc(cr.name)}</div>
+                              <div class="text-[11px] text-slate-500">${clsList.length} sala(s) • ${cStat.played}J (${cStat.wins}V ${cStat.draws}E ${cStat.losses}D) • Gols ${cStat.gf}:${cStat.ga}</div>
+                            </div>
+                            ${
+                              isAdmin()
+                                ? `<div class="flex items-center gap-2 no-print">
+                                    <button type="button" onclick="editCoursePrompt('${esc(cr.id)}')" class="text-xs font-semibold text-blue-600 hover:underline">Editar</button>
+                                    <button type="button" onclick="deleteCourse('${esc(cr.id)}')" class="text-xs font-semibold text-red-600 hover:underline">Excluir</button>
+                                  </div>`
+                                : ''
+                            }
+                          </div>
+                          ${
+                            clsList.length > 0
+                              ? `<div class="mt-2.5 flex flex-wrap gap-1.5">
+                                  ${clsList.map(cl => {
+                                    const clStat = stats.byClassroom.find(x => x.id === cl.id) || { played: 0 };
+                                    return `
+                                      <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs">
+                                        <b>${esc(cl.name)}</b> <span class="text-slate-400">(${clStat.played}J)</span>
+                                        ${isAdmin() ? `<button type="button" onclick="deleteClassroom('${esc(cl.id)}')" class="text-red-500 hover:text-red-700 font-bold ml-1" title="Excluir sala">×</button>` : ''}
+                                      </span>
+                                    `;
+                                  }).join('')}
+                                </div>`
+                              : ''
+                          }
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>`
+            }
+          </div>
+
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Artilharia contra o Recorte Selecionado</h3>
+            ${renderMiniLeaderboard(oppStats.playersList, 'goals', 'gols')}
+          </div>
+        </div>
+      `;
+    }
+
+    async function addCoursePrompt() {
+      if (!canMutate()) return;
+      const name = prompt('Nome do novo curso (ex: Desenvolvimento de Sistemas):');
+      if (!name || !name.trim()) return;
+      state.db.courses.push({ id: uid('crs'), name: name.trim(), description: '' });
+      await saveDB(state.db);
+      render();
+      showToast('Curso adicionado.');
+    }
+
+    async function editCoursePrompt(id) {
+      if (!canMutate()) return;
+      const crs = (state.db.courses || []).find(c => c.id === id);
+      if (!crs) return;
+      const name = prompt('Novo nome do curso:', crs.name);
+      if (!name || !name.trim()) return;
+      crs.name = name.trim();
+      await saveDB(state.db);
+      render();
+      showToast('Curso atualizado.');
+    }
+
+    async function deleteCourse(id) {
+      if (!canMutate()) return;
+      const hasMatches = (state.db.matches || []).some(m => m.courseId === id);
+      if (hasMatches) {
+        showToast('Não é possível excluir: existem partidas vinculadas a este curso.', 'error');
+        return;
+      }
+      state.db.courses = (state.db.courses || []).filter(c => c.id !== id);
+      state.db.classrooms = (state.db.classrooms || []).filter(cl => cl.courseId !== id);
+      await saveDB(state.db);
+      render();
+      showToast('Curso excluído.');
+    }
+
+    async function addClassroomPrompt() {
+      if (!canMutate()) return;
+      if (!(state.db.courses || []).length) {
+        showToast('Cadastre um curso primeiro.', 'error');
+        return;
+      }
+      const courseNames = state.db.courses.map((c, i) => `${i + 1} - ${c.name}`).join('\n');
+      const idxStr = prompt(`Escolha o número do curso:\n${courseNames}`);
+      const idx = parseInt(idxStr, 10) - 1;
+      if (isNaN(idx) || !state.db.courses[idx]) return;
+      const name = prompt('Nome da sala (ex: 3º DS A):');
+      if (!name || !name.trim()) return;
+      state.db.classrooms.push({ id: uid('cls'), courseId: state.db.courses[idx].id, name: name.trim(), description: '' });
+      await saveDB(state.db);
+      render();
+      showToast('Sala cadastrada.');
+    }
+
+    async function deleteClassroom(id) {
+      if (!canMutate()) return;
+      const hasMatches = (state.db.matches || []).some(m => m.classroomId === id);
+      if (hasMatches) {
+        showToast('Não é possível excluir: existem partidas vinculadas a esta sala.', 'error');
+        return;
+      }
+      state.db.classrooms = (state.db.classrooms || []).filter(c => c.id !== id);
+      await saveDB(state.db);
+      render();
+      showToast('Sala removida.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 5: CAMPEONATOS
+     * =========================================================================
+     */
+    function renderChampionshipsArea(stats) {
+      const champs = state.db.championships || [];
+      return `
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Campeonatos e Torneios</h2>
+            <p class="text-xs text-slate-500">Desempenho, gols, artilharia e histórico por competição</p>
+          </div>
+          ${
+            isAdmin()
+              ? `<button type="button" onclick="openChampionshipModal()" class="px-4 py-2 rounded-xl btn-primary text-xs font-semibold no-print">+ Novo Campeonato</button>`
+              : ''
+          }
+        </div>
+
+        ${
+          champs.length === 0
+            ? `<div class="card-sport p-10 text-center">
+                <p class="text-sm font-semibold text-navy-950">Nenhum campeonato cadastrado.</p>
+                <p class="text-xs text-slate-500 mt-1">${isAdmin() ? 'Adicione competições para organizar as partidas do 3º P-Tech FC.' : 'Aguardando cadastro pelo administrador.'}</p>
+              </div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                ${champs.map(c => {
+                  const cs = stats.byChampionship.find(x => x.id === c.id) || { played: 0, wins: 0, draws: 0, losses: 0, gf: 0, ga: 0 };
+                  const pts = cs.wins * 3 + cs.draws;
+                  const apr = cs.played > 0 ? ((pts / (cs.played * 3)) * 100).toFixed(1) : '0.0';
+                  const season = (state.db.seasons || []).find(s => s.id === c.seasonId);
+                  return `
+                    <div class="card-sport p-5">
+                      <div class="flex items-start justify-between gap-2 mb-3">
+                        <div>
+                          <h3 class="text-base font-extrabold text-navy-950">${esc(c.name)}</h3>
+                          <p class="text-xs text-slate-500">${c.year || ''} ${season ? '• ' + esc(season.name) : ''} ${c.format ? '• ' + esc(c.format) : ''}</p>
+                        </div>
+                        <span class="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-700">${apr}%</span>
+                      </div>
+                      ${c.description ? `<p class="text-xs text-slate-600 mb-3">${esc(c.description)}</p>` : ''}
+                      <div class="grid grid-cols-4 gap-2 text-center bg-slate-50 p-3 rounded-xl text-xs">
+                        <div><b>${cs.played}</b><div class="text-[10px] text-slate-500">Jogos</div></div>
+                        <div><b class="text-emerald-600">${cs.wins}</b><div class="text-[10px] text-slate-500">Vitórias</div></div>
+                        <div><b>${cs.draws}</b><div class="text-[10px] text-slate-500">Empates</div></div>
+                        <div><b class="text-red-600">${cs.losses}</b><div class="text-[10px] text-slate-500">Derrotas</div></div>
+                      </div>
+                      <div class="mt-3 flex items-center justify-between text-xs text-slate-500">
+                        <span>Gols: <b>${cs.gf}</b> pró / <b>${cs.ga}</b> contra</span>
+                        ${
+                          isAdmin()
+                            ? `<button type="button" onclick="deleteChampionship('${esc(c.id)}')" class="text-red-600 font-semibold hover:underline no-print">Excluir</button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
+      `;
+    }
+
+    function openChampionshipModal() {
+      if (!canMutate()) return;
+      state.championshipFormModal = {
+        open: true,
+        draft: {
+          id: uid('champ'),
+          name: '',
+          year: new Date().getFullYear(),
+          seasonId: state.db.seasons[0]?.id || '',
+          startDate: '',
+          endDate: '',
+          format: '',
+          status: 'active',
+          description: ''
+        }
+      };
+      renderModalContainer();
+    }
+
+    async function deleteChampionship(id) {
+      if (!canMutate()) return;
+      state.db.championships = (state.db.championships || []).filter(c => c.id !== id);
+      await saveDB(state.db);
+      render();
+      showToast('Campeonato removido.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 6: ESTATÍSTICAS, ANÁLISES E RANKINGS GERAIS
+     * =========================================================================
+     */
+    function renderAnalyticsArea(stats) {
+      return `
+        ${renderGlobalFiltersBar()}
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5 no-print">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Estatísticas, Análises e Rankings</h2>
+            <p class="text-xs text-slate-500">Gráficos interativos e rankings oficiais com empates preservados</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="exportScorersCSV(currentComputedStats)" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Exportar Artilharia CSV
+            </button>
+            <button type="button" onclick="window.print()" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+              Imprimir Relatório
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Artilharia — Comparativo de Gols</h3>
+            <div class="h-64 relative"><canvas id="chart-scorers-bar"></canvas></div>
+          </div>
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Participação nos Gols (Rosca)</h3>
+            <div class="h-64 relative"><canvas id="chart-scorers-doughnut"></canvas></div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Assistências por Atleta</h3>
+            <div class="h-60 relative"><canvas id="chart-assists-bar"></canvas></div>
+          </div>
+          <div class="card-sport p-5">
+            <h3 class="text-sm font-bold text-navy-950 mb-3">Gols por Curso Adversário</h3>
+            <div class="h-60 relative"><canvas id="chart-courses-bar"></canvas></div>
+          </div>
+        </div>
+
+        <div class="card-sport p-5">
+          <h3 class="text-sm font-bold text-navy-950 mb-4">Tabela Geral de Desempenho Individual</h3>
+          ${
+            stats.playersList.length === 0
+              ? `<p class="text-xs text-slate-400 py-6 text-center">Nenhum jogador cadastrado.</p>`
+              : `<div class="overflow-x-auto">
+                  <table class="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr class="border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                        <th class="py-2.5 pr-3">Jogador</th>
+                        <th class="py-2.5 pr-3">Jogos</th>
+                        <th class="py-2.5 pr-3">Gols</th>
+                        <th class="py-2.5 pr-3">Assist.</th>
+                        <th class="py-2.5 pr-3">Part. Gols</th>
+                        <th class="py-2.5 pr-3">Méd. Gols</th>
+                        <th class="py-2.5">Cartões</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${[...stats.playersList]
+                        .sort((a, b) => b.goals - a.goals || b.assists - a.assists || a.played - b.played)
+                        .map(p => `
+                          <tr onclick="openPlayerDetail('${esc(p.player.id)}')" class="cursor-pointer hover:bg-slate-50">
+                            <td class="py-2.5 pr-3 font-bold text-navy-950">${esc(p.player.fullName)}</td>
+                            <td class="py-2.5 pr-3">${p.played}</td>
+                            <td class="py-2.5 pr-3 font-extrabold text-blue-600">${p.goals}</td>
+                            <td class="py-2.5 pr-3 font-semibold">${p.assists}</td>
+                            <td class="py-2.5 pr-3">${p.goalParticipations}</td>
+                            <td class="py-2.5 pr-3">${p.goalAvg.toFixed(2)}</td>
+                            <td class="py-2.5">${p.yellowCards}A / ${p.redCards}V</td>
+                          </tr>
+                        `).join('')}
+                    </tbody>
+                  </table>
+                </div>`
+          }
+        </div>
+      `;
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 7: TEMPORADAS E GALERIA DE FOTOS
+     * =========================================================================
+     */
+    function renderSeasonsAndGalleryArea() {
+      const seasons = state.db.seasons || [];
+      const photos = state.db.photos || [];
+
+      return `
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Temporadas e Galeria de Fotos</h2>
+            <p class="text-xs text-slate-500">Ciclos anuais, elencos participantes e acervo fotográfico persistente</p>
+          </div>
+          <div class="flex items-center gap-2 no-print">
+            ${
+              isAdmin()
+                ? `<button type="button" onclick="openSeasonModal()" class="px-3.5 py-2 rounded-xl bg-navy-900 text-white text-xs font-semibold hover:bg-navy-950">+ Nova Temporada</button>
+                   <button type="button" onclick="openPhotoModal()" class="px-4 py-2 rounded-xl btn-primary text-xs font-semibold">+ Enviar Foto</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
+          ${
+            seasons.length === 0
+              ? `<div class="card-sport p-6 col-span-2 text-center text-xs text-slate-500">Nenhuma temporada cadastrada ainda.</div>`
+              : seasons.map(s => {
+                  const sMatches = (state.db.matches || []).filter(m => m.seasonId === s.id && m.status === 'finished');
+                  const sPlayers = (state.db.players || []).filter(p => (p.seasonIds || []).includes(s.id));
+                  const cover = photos.find(ph => ph.id === s.coverPhotoId) || photos.find(ph => ph.seasonId === s.id);
+                  return `
+                    <div class="card-sport overflow-hidden">
+                      ${cover ? `<img src="${cover.dataUrl}" alt="${esc(cover.title)}" class="w-full h-40 object-cover border-b border-slate-100" />` : ''}
+                      <div class="p-5">
+                        <div class="flex items-center justify-between gap-2">
+                          <h3 class="text-base font-extrabold text-navy-950">${esc(s.name)} (${s.year || ''})</h3>
+                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-700">${s.status === 'active' ? 'Ativa' : 'Encerrada'}</span>
+                        </div>
+                        <p class="text-xs text-slate-500 mt-1">${formatDateBR(s.startDate)} até ${formatDateBR(s.endDate)} • ${sMatches.length} jogo(s) • ${sPlayers.length} atleta(s)</p>
+                        ${s.description ? `<p class="text-xs text-slate-600 mt-2">${esc(s.description)}</p>` : ''}
+                        <div class="mt-3 flex flex-wrap gap-1.5">
+                          ${sPlayers.map(pl => `<span onclick="openPlayerDetail('${esc(pl.id)}')" class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-blue-100 text-[11px] font-medium cursor-pointer">${esc(pl.jerseyName || pl.fullName)}</span>`).join('')}
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')
+          }
+        </div>
+
+        <h3 class="text-base font-bold text-navy-950 mb-3">Galeria de Fotos (${photos.length})</h3>
+        ${
+          photos.length === 0
+            ? `<div class="card-sport p-8 text-center text-xs text-slate-400">Nenhuma fotografia enviada até o momento.</div>`
+            : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${photos.map(ph => {
+                  const sea = seasons.find(s => s.id === ph.seasonId);
+                  return `
+                    <div class="card-sport overflow-hidden flex flex-col">
+                      <img src="${ph.dataUrl}" alt="${esc(ph.title)}" onclick="openLightbox('${esc(ph.id)}')" class="w-full h-48 object-cover cursor-pointer hover:opacity-95 transition" />
+                      <div class="p-4 flex-1 flex flex-col justify-between">
+                        <div>
+                          <div class="flex items-center justify-between gap-2">
+                            <div class="text-sm font-bold text-navy-950">${esc(ph.title || 'Foto do Time')}</div>
+                            ${ph.isCover ? `<span class="px-2 py-0.5 rounded bg-blue-100 text-blue-700 text-[10px] font-bold">CAPA</span>` : ''}
+                          </div>
+                          <div class="text-[11px] text-slate-400 mt-0.5">${formatDateBR(ph.takenAt)} ${sea ? '• ' + esc(sea.name) : ''}</div>
+                          ${ph.caption ? `<p class="text-xs text-slate-600 mt-2">${esc(ph.caption)}</p>` : ''}
+                        </div>
+                        ${
+                          isAdmin()
+                            ? `<div class="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs no-print">
+                                <button type="button" onclick="setCoverPhoto('${esc(ph.id)}')" class="font-semibold text-blue-600 hover:underline">Definir capa</button>
+                                <button type="button" onclick="deletePhoto('${esc(ph.id)}')" class="font-semibold text-red-600 hover:underline">Excluir</button>
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
+      `;
+    }
+
+    function openSeasonModal() {
+      if (!canMutate()) return;
+      state.seasonFormModal = {
+        open: true,
+        draft: {
+          id: uid('sea'),
+          name: '',
+          year: new Date().getFullYear(),
+          startDate: '',
+          endDate: '',
+          status: 'active',
+          description: '',
+          coverPhotoId: null
+        }
+      };
+      renderModalContainer();
+    }
+
+    function openPhotoModal() {
+      if (!canMutate()) return;
+      state.photoUploadModal = {
+        open: true,
+        draft: {
+          id: uid('pho'),
+          seasonId: state.db.seasons[0]?.id || '',
+          title: '',
+          caption: '',
+          takenAt: new Date().toISOString().slice(0, 10),
+          dataUrl: '',
+          isCover: false
+        }
+      };
+      renderModalContainer();
+    }
+
+    function openLightbox(photoId) {
+      state.lightboxPhotoId = photoId;
+      renderModalContainer();
+    }
+
+    async function setCoverPhoto(photoId) {
+      if (!canMutate()) return;
+      const ph = (state.db.photos || []).find(p => p.id === photoId);
+      if (!ph) return;
+      (state.db.photos || []).forEach(item => {
+        if (item.seasonId === ph.seasonId) item.isCover = item.id === photoId;
+      });
+      const sea = (state.db.seasons || []).find(s => s.id === ph.seasonId);
+      if (sea) sea.coverPhotoId = photoId;
+      await saveDB(state.db);
+      render();
+      showToast('Foto definida como capa.');
+    }
+
+    async function deletePhoto(photoId) {
+      if (!canMutate()) return;
+      state.db.photos = (state.db.photos || []).filter(p => p.id !== photoId);
+      await saveDB(state.db);
+      render();
+      showToast('Fotografia excluída.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 8: GERENCIAMENTO DE USUÁRIOS (VISÍVEL APENAS AO ADMIN LOGADO)
+     * =========================================================================
+     */
+    function renderUsersArea() {
+      if (!isAdmin()) {
+        return `<div class="card-sport p-8 text-center text-xs text-slate-500">Área restrita ao administrador.</div>`;
+      }
+      const users = state.db.users || [];
+      return `
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-lg font-bold text-navy-950">Usuários e Permissões Administrativas</h2>
+            <p class="text-xs text-slate-500">Gerencie contas autorizadas a editar o sistema</p>
+          </div>
+          <button type="button" onclick="openUserModal()" class="px-4 py-2 rounded-xl btn-primary text-xs font-semibold">+ Novo Usuário</button>
+        </div>
+
+        <div class="card-sport p-5">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                  <th class="py-2.5 pr-3">Nome</th>
+                  <th class="py-2.5 pr-3">E-mail</th>
+                  <th class="py-2.5 pr-3">Perfil</th>
+                  <th class="py-2.5 pr-3">Status</th>
+                  <th class="py-2.5">Ações</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${users.map(u => `
+                  <tr>
+                    <td class="py-3 pr-3 font-bold text-navy-950">${esc(u.name)}</td>
+                    <td class="py-3 pr-3 text-slate-600">${esc(u.email)}</td>
+                    <td class="py-3 pr-3">
+                      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${u.role === 'admin' ? 'bg-navy-950 text-white' : 'bg-blue-100 text-blue-700'}">
+                        ${u.role === 'admin' ? 'Administrador' : 'Consulta'}
+                      </span>
+                    </td>
+                    <td class="py-3 pr-3">${u.active !== false ? 'Ativo' : 'Inativo'}</td>
+                    <td class="py-3">
+                      ${
+                        u.email.toLowerCase() !== MASTER_ADMIN_EMAIL && u.id !== state.currentUser.id
+                          ? `<button type="button" onclick="toggleUserActive('${esc(u.id)}')" class="text-xs font-semibold text-blue-600 hover:underline mr-3">
+                              ${u.active !== false ? 'Desativar' : 'Ativar'}
+                             </button>
+                             <button type="button" onclick="deleteUser('${esc(u.id)}')" class="text-xs font-semibold text-red-600 hover:underline">Excluir</button>`
+                          : `<span class="text-slate-400">Conta principal</span>`
+                      }
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function openUserModal() {
+      if (!canMutate()) return;
+      state.userFormModal = {
+        open: true,
+        draft: { name: '', email: '', password: '', role: 'admin', active: true }
+      };
+      renderModalContainer();
+    }
+
+    async function toggleUserActive(id) {
+      if (!canMutate()) return;
+      const u = (state.db.users || []).find(x => x.id === id);
+      if (!u) return;
+      u.active = u.active === false ? true : false;
+      await saveDB(state.db);
+      render();
+      showToast('Status do usuário atualizado.');
+    }
+
+    async function deleteUser(id) {
+      if (!canMutate()) return;
+      state.db.users = (state.db.users || []).filter(x => x.id !== id);
+      await saveDB(state.db);
+      render();
+      showToast('Usuário excluído.');
+    }
+
+    /**
+     * =========================================================================
+     * ÁREA 9: CONFIGURAÇÕES E BACKUP
+     * =========================================================================
+     */
+    function renderSettingsArea() {
+      const m = state.db.meta || {};
+      return `
+        <div class="space-y-6">
+          <div class="card-sport p-6">
+            <h2 class="text-lg font-bold text-navy-950 mb-1">Exportação de Backup e Sincronização</h2>
+            <p class="text-xs text-slate-500 mb-4">
+              Qualquer visitante pode baixar uma cópia de consulta em JSON. Apenas o administrador autenticado pode restaurar backups ou alterar endpoints remotos.
+            </p>
+
+            <div class="flex flex-wrap gap-3 mb-6">
+              <button type="button" onclick="downloadJSONBackup(state.db)" class="px-4 py-2.5 rounded-xl btn-primary text-xs font-semibold">
+                Baixar Backup Completo (JSON)
+              </button>
+              ${
+                isAdmin()
+                  ? `<label class="px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50 cursor-pointer">
+                      Restaurar Backup JSON
+                      <input type="file" accept="application/json" onchange="restoreJSONBackupFile(this.files[0])" class="hidden" />
+                    </label>`
+                  : ''
+              }
+            </div>
+
+            ${
+              isAdmin()
+                ? `<form id="remote-sync-form" class="space-y-4 pt-4 border-t border-slate-100">
+                    <div class="text-xs font-bold uppercase tracking-wider text-navy-900">Endpoint de Persistência Remota (Opcional / Produção)</div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">URL do Endpoint JSON (GET/PUT)</label>
+                        <input type="url" name="remoteSyncUrl" value="${esc(m.remoteSyncUrl || '')}"
+                          placeholder="https://seu-projeto.vercel.app/api/store"
+                          class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+                      </div>
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">Token / Chave de Acesso (opcional)</label>
+                        <input type="password" name="remoteApiKey" value="${esc(m.remoteApiKey || '')}"
+                          placeholder="Chave configurada no ambiente"
+                          class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3">
+                      <button type="submit" class="px-4 py-2 rounded-xl bg-navy-900 text-white text-xs font-semibold hover:bg-navy-950">Salvar Configuração</button>
+                      <button type="button" onclick="triggerPullRemote()" class="px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-navy-950 hover:bg-slate-50">
+                        Sincronizar Dados do Servidor Agora
+                      </button>
+                      ${m.lastSyncAt ? `<span class="text-xs text-slate-500">Última sincronização: ${esc(new Date(m.lastSyncAt).toLocaleString('pt-BR'))}</span>` : ''}
+                    </div>
+                  </form>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    async function restoreJSONBackupFile(file) {
+      if (!canMutate() || !file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || !Array.isArray(parsed.players) || !Array.isArray(parsed.matches)) {
+          showToast('Arquivo de backup inválido.', 'error');
+          return;
+        }
+        state.db = { ...createEmptyDatabase(), ...parsed };
+        await ensureMasterAdminAccount(state.db);
+        await saveDB(state.db);
+        restoreSession();
+        render();
+        showToast('Backup restaurado com sucesso!');
+      } catch (e) {
+        showToast(`Erro ao restaurar backup: ${e.message}`, 'error');
+      }
+    }
+
+    async function triggerPullRemote() {
+      const res = await pullRemoteDB(state.db);
+      if (!res.ok) {
+        showToast(res.message, 'error');
+        return;
+      }
+      state.db = res.data;
+      render();
+      showToast('Dados atualizados a partir do servidor remoto!');
+    }
+
+    /**
+     * =========================================================================
+     * EXPORTAÇÕES CSV
+     * =========================================================================
+     */
+    function exportMatchesCSV() {
+      const list = filterMatches(state.db, state.filters);
+      downloadCSV(
+        'partidas-3ptech-fc.csv',
+        ['Data', 'Hora', 'Adversario', 'Gols_PTech', 'Gols_Adversario', 'Situacao', 'Local'],
+        list.map(m => [
+          m.date,
+          m.startTime || '',
+          m.opponentName,
+          m.goalsFor ?? 0,
+          m.goalsAgainst ?? 0,
+          m.status,
+          m.venue || ''
+        ])
+      );
+    }
+
+    function exportPlayersCSV(stats) {
+      downloadCSV(
+        'jogadores-3ptech-fc.csv',
+        ['Nome', 'Camisa', 'Numero', 'Posicao', 'Partidas', 'Gols', 'Assistencias', 'Participacoes_Gols', 'Media_Gols'],
+        stats.playersList.map(p => [
+          p.player.fullName,
+          p.player.jerseyName || '',
+          p.player.number || '',
+          p.player.position || '',
+          p.played,
+          p.goals,
+          p.assists,
+          p.goalParticipations,
+          p.goalAvg.toFixed(2)
+        ])
+      );
+    }
+
+    function exportScorersCSV(stats) {
+      const sorted = [...stats.playersList].sort((a, b) => b.goals - a.goals);
+      downloadCSV(
+        'artilharia-3ptech-fc.csv',
+        ['Posicao', 'Jogador', 'Gols', 'Partidas', 'Media_Gols_Por_Jogo'],
+        sorted.map((p, i) => [i + 1, p.player.fullName, p.goals, p.played, p.goalAvg.toFixed(2)])
+      );
+    }
+
+    function exportOpponentsCSV(oppStats) {
+      downloadCSV(
+        'adversarios-3ptech-fc.csv',
+        ['Curso', 'Jogos', 'Vitorias', 'Empates', 'Derrotas', 'Gols_Pro', 'Gols_Contra', 'Saldo'],
+        oppStats.byCourse.map(c => [c.name, c.played, c.wins, c.draws, c.losses, c.gf, c.ga, c.gf - c.ga])
+      );
+    }
+
+    /**
+     * =========================================================================
+     * MODAIS INTERATIVOS (INCLUINDO MODAL DE LOGIN ESCONDIDO DO ADMIN)
+     * =========================================================================
+     */
+    function renderModalContainer() {
+      const container = document.getElementById('modal-container');
+      if (!container) return;
+
+      // Modal de Login Administrativo (acionado pelo botão escondido ou Ctrl+Shift+L)
+      if (state.adminLoginModalOpen && !isAdmin()) {
+        container.innerHTML = `
+          <div onclick="closeHiddenAdminLogin()" class="fixed inset-0 z-50 bg-navy-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div onclick="event.stopPropagation()" class="bg-white rounded-2xl max-w-sm w-full p-6 sm:p-7 shadow-2xl border border-slate-200">
+              <div class="flex items-center justify-between mb-5">
+                <div class="flex items-center gap-2.5">
+                  ${renderCrestSVG(34)}
+                  <div>
+                    <h3 class="text-base font-extrabold text-navy-950">Acesso Administrativo</h3>
+                    <p class="text-[11px] text-slate-500">3º P-Tech FC • Gestão e Cadastros</p>
+                  </div>
+                </div>
+                <button type="button" onclick="closeHiddenAdminLogin()" class="text-slate-400 hover:text-navy-950 text-xl font-bold leading-none">×</button>
+              </div>
+
+              ${
+                state.authMessage
+                  ? `<div class="mb-4 p-3 rounded-xl text-xs font-medium border ${
+                      state.authMessage.type === 'error'
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-blue-50 text-blue-800 border-blue-200'
+                    }">${esc(state.authMessage.text)}</div>`
+                  : ''
+              }
+
+              <form id="hidden-admin-login-form" class="space-y-4">
+                <div>
+                  <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">E-mail do Administrador</label>
+                  <input type="email" name="email" required autocomplete="username" placeholder="seu@email.com"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">Senha</label>
+                  <div class="relative">
+                    <input type="${state.showPassword ? 'text' : 'password'}" name="password" required autocomplete="current-password" placeholder="••••••••"
+                      class="w-full pr-14 px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                    <button type="button" onclick="togglePasswordVisibility()" class="absolute right-3 top-2.5 text-[11px] font-semibold text-blue-600 hover:text-navy-950">
+                      ${state.showPassword ? 'Ocultar' : 'Ver'}
+                    </button>
+                  </div>
+                </div>
+                <label class="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                  <input type="checkbox" name="rememberMe" checked class="rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
+                  <span>Manter sessão conectada neste dispositivo</span>
+                </label>
+                <button type="submit" class="w-full py-2.5 rounded-xl font-semibold text-xs btn-primary">
+                  Entrar como Administrador
+                </button>
+              </form>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('hidden-admin-login-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const email = (fd.get('email') || '').trim().toLowerCase();
+          const password = fd.get('password') || '';
+          const rememberMe = fd.get('rememberMe') === 'on';
+
+          const sec = state.db.loginSecurity || { failedAttempts: {}, maxAttempts: 5, lockoutMinutes: 5 };
+          const attemptInfo = sec.failedAttempts[email] || { count: 0, lockedUntil: 0 };
+
+          if (attemptInfo.lockedUntil && Date.now() < attemptInfo.lockedUntil) {
+            const remainingSec = Math.ceil((attemptInfo.lockedUntil - Date.now()) / 1000);
+            state.authMessage = {
+              type: 'error',
+              text: `Muitas tentativas inválidas. Aguarde ${remainingSec}s para tentar novamente.`
+            };
+            renderModalContainer();
+            return;
+          }
+
+          await ensureMasterAdminAccount(state.db);
+          const user = (state.db.users || []).find(
+            u => u.email.toLowerCase() === email && u.role === 'admin' && u.active !== false
+          );
+
+          if (!user) {
+            attemptInfo.count += 1;
+            if (attemptInfo.count >= sec.maxAttempts) {
+              attemptInfo.lockedUntil = Date.now() + sec.lockoutMinutes * 60 * 1000;
+              attemptInfo.count = 0;
+            }
+            sec.failedAttempts[email] = attemptInfo;
+            state.db.loginSecurity = sec;
+            await saveDB(state.db);
+            state.authMessage = { type: 'error', text: 'Credenciais administrativas inválidas.' };
+            renderModalContainer();
+            return;
+          }
+
+          const computedHash = await hashPassword(password, user.salt);
+          if (computedHash !== user.passwordHash) {
+            attemptInfo.count += 1;
+            if (attemptInfo.count >= sec.maxAttempts) {
+              attemptInfo.lockedUntil = Date.now() + sec.lockoutMinutes * 60 * 1000;
+              attemptInfo.count = 0;
+              state.authMessage = {
+                type: 'error',
+                text: `Bloqueio temporário de ${sec.lockoutMinutes} min por tentativas excedidas.`
+              };
+            } else {
+              state.authMessage = {
+                type: 'error',
+                text: `Senha incorreta. Restam ${sec.maxAttempts - attemptInfo.count} tentativa(s).`
+              };
+            }
+            sec.failedAttempts[email] = attemptInfo;
+            state.db.loginSecurity = sec;
+            await saveDB(state.db);
+            renderModalContainer();
+            return;
+          }
+
+          delete sec.failedAttempts[email];
+          state.db.loginSecurity = sec;
+          await saveDB(state.db);
+          createSession(user, rememberMe);
+          state.adminLoginModalOpen = false;
+          state.authMessage = null;
+          render();
+          showToast(`Autenticado como Administrador (${user.email}). Cadastros liberados!`);
+        });
+        return;
+      }
+
+      // Lightbox de foto
+      if (state.lightboxPhotoId) {
+        const ph = (state.db.photos || []).find(p => p.id === state.lightboxPhotoId);
+        if (ph) {
+          container.innerHTML = `
+            <div onclick="state.lightboxPhotoId = null; renderModalContainer();" class="fixed inset-0 z-50 bg-navy-950/90 flex items-center justify-center p-4">
+              <div onclick="event.stopPropagation()" class="max-w-3xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl">
+                <img src="${ph.dataUrl}" alt="${esc(ph.title)}" class="w-full max-h-[75vh] object-contain bg-navy-950" />
+                <div class="p-4 flex items-center justify-between gap-3">
+                  <div>
+                    <div class="text-sm font-bold text-navy-950">${esc(ph.title || 'Fotografia')}</div>
+                    ${ph.caption ? `<div class="text-xs text-slate-600 mt-0.5">${esc(ph.caption)}</div>` : ''}
+                  </div>
+                  <button type="button" onclick="state.lightboxPhotoId = null; renderModalContainer();" class="px-3 py-1.5 rounded-lg bg-slate-100 text-xs font-semibold">Fechar</button>
+                </div>
+              </div>
+            </div>
+          `;
+          return;
+        }
+      }
+
+      // Modal de Partida
+      if (state.matchFormModal.open && state.matchFormModal.draft) {
+        const d = state.matchFormModal.draft;
+        const classroomsFiltered = d.courseId
+          ? (state.db.classrooms || []).filter(c => c.courseId === d.courseId)
+          : (state.db.classrooms || []);
+
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+            <div class="bg-white rounded-2xl max-w-4xl w-full max-h-[92vh] overflow-y-auto p-6 shadow-2xl border border-slate-200 my-auto">
+              <div class="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+                <h3 class="text-lg font-extrabold text-navy-950">${state.matchFormModal.editId ? 'Editar Partida' : 'Cadastrar Nova Partida'}</h3>
+                <button type="button" onclick="closeMatchModal()" class="text-slate-400 hover:text-navy-950 text-xl font-bold">×</button>
+              </div>
+
+              <form id="match-draft-form" class="space-y-5 text-xs">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Data *</label>
+                    <input type="date" name="date" value="${esc(d.date)}" required class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Horário Início</label>
+                    <input type="time" name="startTime" value="${esc(d.startTime || '')}" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Horário Término</label>
+                    <input type="time" name="endTime" value="${esc(d.endTime || '')}" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Temporada</label>
+                    <select name="seasonId" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="">Sem temporada</option>
+                      ${(state.db.seasons || []).map(s => `<option value="${esc(s.id)}" ${d.seasonId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Campeonato</label>
+                    <select name="championshipId" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="">Sem campeonato</option>
+                      ${(state.db.championships || []).map(c => `<option value="${esc(c.id)}" ${d.championshipId === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Fase</label>
+                    <input type="text" name="phase" value="${esc(d.phase || '')}" placeholder="Ex: Grupos, Quartas, Final" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Adversário (Nome/Sala) *</label>
+                    <input type="text" name="opponentName" value="${esc(d.opponentName || '')}" required placeholder="Ex: 3º DS A" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Curso do Adversário</label>
+                    <select name="courseId" onchange="syncMatchDraftCourse(this.value)" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="">Não informado</option>
+                      ${(state.db.courses || []).map(cr => `<option value="${esc(cr.id)}" ${d.courseId === cr.id ? 'selected' : ''}>${esc(cr.name)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Sala do Adversário</label>
+                    <select name="classroomId" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="">Não informada</option>
+                      ${classroomsFiltered.map(cl => `<option value="${esc(cl.id)}" ${d.classroomId === cl.id ? 'selected' : ''}>${esc(cl.name)}</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Local</label>
+                    <input type="text" name="venue" value="${esc(d.venue || '')}" placeholder="Quadra / Campo" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Mando</label>
+                    <select name="side" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="home" ${d.side === 'home' ? 'selected' : ''}>Mandante</option>
+                      <option value="away" ${d.side === 'away' ? 'selected' : ''}>Visitante</option>
+                      <option value="neutral" ${d.side === 'neutral' ? 'selected' : ''}>Neutro</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Situação</label>
+                    <select name="status" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="finished" ${d.status === 'finished' ? 'selected' : ''}>Finalizada</option>
+                      <option value="scheduled" ${d.status === 'scheduled' ? 'selected' : ''}>Agendada</option>
+                      <option value="in_progress" ${d.status === 'in_progress' ? 'selected' : ''}>Em andamento</option>
+                      <option value="cancelled" ${d.status === 'cancelled' ? 'selected' : ''}>Cancelada</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <div class="font-bold text-navy-950 mb-2.5">Placar e Pênaltis</div>
+                  <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label class="block text-slate-600 mb-1">Gols 3º P-Tech FC</label>
+                      <input type="number" min="0" name="goalsFor" value="${d.goalsFor ?? 0}" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white" />
+                    </div>
+                    <div>
+                      <label class="block text-slate-600 mb-1">Gols Adversário</label>
+                      <input type="number" min="0" name="goalsAgainst" value="${d.goalsAgainst ?? 0}" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white" />
+                    </div>
+                    <div class="flex items-end pb-2">
+                      <label class="inline-flex items-center gap-2 font-semibold text-navy-950 cursor-pointer">
+                        <input type="checkbox" name="hasPenalties" ${d.hasPenalties ? 'checked' : ''} onchange="toggleDraftPenalties(this.checked)" />
+                        <span>Teve pênaltis?</span>
+                      </label>
+                    </div>
+                    <div class="${d.hasPenalties ? 'grid grid-cols-2 gap-1.5' : 'hidden'}">
+                      <div>
+                        <label class="block text-[10px] text-slate-500">Pên. P-Tech</label>
+                        <input type="number" min="0" name="penaltiesFor" value="${d.penaltiesFor ?? 0}" class="w-full px-2 py-2 rounded-lg border border-slate-300 bg-white" />
+                      </div>
+                      <div>
+                        <label class="block text-[10px] text-slate-500">Pên. Adv.</label>
+                        <input type="number" min="0" name="penaltiesAgainst" value="${d.penaltiesAgainst ?? 0}" class="w-full px-2 py-2 rounded-lg border border-slate-300 bg-white" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <div class="flex items-center justify-between mb-2.5">
+                    <span class="font-bold text-navy-950">Escalação e Participação em Campo</span>
+                    <button type="button" onclick="addLineupRow()" class="px-2.5 py-1 rounded-lg bg-navy-950 text-white font-semibold">+ Adicionar Atleta</button>
+                  </div>
+                  <p class="text-[11px] text-slate-500 mb-2.5">Marque "Entrou" para titulares ou reservas que efetivamente participaram.</p>
+                  <div class="space-y-2">
+                    ${(d.lineup || []).map((row, idx) => `
+                      <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-slate-200">
+                        <select onchange="updateDraftLineup(${idx}, 'playerId', this.value)" class="sm:col-span-4 px-2 py-1.5 rounded border border-slate-200">
+                          <option value="">Selecione atleta...</option>
+                          ${(state.db.players || []).map(p => `<option value="${esc(p.id)}" ${row.playerId === p.id ? 'selected' : ''}>${esc(p.fullName)} (#${esc(p.number || '-')})</option>`).join('')}
+                        </select>
+                        <select onchange="updateDraftLineup(${idx}, 'role', this.value)" class="sm:col-span-2 px-2 py-1.5 rounded border border-slate-200">
+                          <option value="starter" ${row.role === 'starter' ? 'selected' : ''}>Titular</option>
+                          <option value="sub" ${row.role === 'sub' ? 'selected' : ''}>Reserva</option>
+                        </select>
+                        <input type="text" value="${esc(row.position || '')}" placeholder="Posição" onchange="updateDraftLineup(${idx}, 'position', this.value)" class="sm:col-span-2 px-2 py-1.5 rounded border border-slate-200" />
+                        <label class="sm:col-span-2 inline-flex items-center gap-1 cursor-pointer">
+                          <input type="checkbox" ${row.enteredField !== false ? 'checked' : ''} onchange="updateDraftLineup(${idx}, 'enteredField', this.checked)" />
+                          <span>Entrou</span>
+                        </label>
+                        <div class="sm:col-span-2 flex items-center justify-between gap-1">
+                          <label class="inline-flex items-center gap-1 cursor-pointer" title="Capitão">
+                            <input type="checkbox" ${row.isCaptain ? 'checked' : ''} onchange="updateDraftLineup(${idx}, 'isCaptain', this.checked)" />
+                            <span>Cap</span>
+                          </label>
+                          <button type="button" onclick="removeDraftLineup(${idx})" class="text-red-600 font-bold px-1.5">×</button>
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <div class="flex items-center justify-between mb-2.5">
+                    <span class="font-bold text-navy-950">Gols Detalhados (Artilharia e Assistências)</span>
+                    <button type="button" onclick="addGoalRow()" class="px-2.5 py-1 rounded-lg bg-navy-950 text-white font-semibold">+ Registrar Gol</button>
+                  </div>
+                  <div class="space-y-2">
+                    ${(d.goals || []).map((g, idx) => `
+                      <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-slate-200">
+                        <select onchange="updateDraftGoal(${idx}, 'scorerType', this.value)" class="sm:col-span-3 px-2 py-1.5 rounded border border-slate-200">
+                          <option value="player" ${g.scorerType === 'player' ? 'selected' : ''}>Gol de Jogador (3º P-Tech)</option>
+                          <option value="own_goal" ${g.scorerType === 'own_goal' ? 'selected' : ''}>Gol Contra (não vai p/ artilharia)</option>
+                          <option value="unknown" ${g.scorerType === 'unknown' ? 'selected' : ''}>Autor Desconhecido</option>
+                          <option value="opponent" ${g.scorerType === 'opponent' ? 'selected' : ''}>Gol do Adversário</option>
+                        </select>
+                        <select onchange="updateDraftGoal(${idx}, 'playerId', this.value)" class="sm:col-span-3 px-2 py-1.5 rounded border border-slate-200 ${g.scorerType !== 'player' ? 'opacity-40 pointer-events-none' : ''}">
+                          <option value="">Autor do gol...</option>
+                          ${(state.db.players || []).map(p => `<option value="${esc(p.id)}" ${g.playerId === p.id ? 'selected' : ''}>${esc(p.fullName)}</option>`).join('')}
+                        </select>
+                        <select onchange="updateDraftGoal(${idx}, 'assistPlayerId', this.value)" class="sm:col-span-3 px-2 py-1.5 rounded border border-slate-200 ${g.scorerType !== 'player' ? 'opacity-40 pointer-events-none' : ''}">
+                          <option value="">Assistência (opcional)</option>
+                          ${(state.db.players || []).map(p => `<option value="${esc(p.id)}" ${g.assistPlayerId === p.id ? 'selected' : ''}>${esc(p.fullName)}</option>`).join('')}
+                        </select>
+                        <div class="sm:col-span-3 flex items-center gap-1.5">
+                          <input type="number" min="0" max="150" value="${g.minute ?? ''}" placeholder="Min" onchange="updateDraftGoal(${idx}, 'minute', this.value)" class="w-16 px-2 py-1.5 rounded border border-slate-200" />
+                          <button type="button" onclick="removeDraftGoal(${idx})" class="text-red-600 font-bold px-2 ml-auto">×</button>
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div>
+                  <label class="block font-semibold text-slate-600 mb-1">Observações da Partida</label>
+                  <textarea name="notes" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300">${esc(d.notes || '')}</textarea>
+                </div>
+
+                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button type="button" onclick="closeMatchModal()" class="px-4 py-2 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+                  <button type="submit" class="px-5 py-2 rounded-xl btn-primary font-semibold">Salvar Partida</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('match-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(e.target);
+          const draft = state.matchFormModal.draft;
+          draft.date = fd.get('date');
+          draft.startTime = fd.get('startTime') || '';
+          draft.endTime = fd.get('endTime') || '';
+          draft.seasonId = fd.get('seasonId') || '';
+          draft.championshipId = fd.get('championshipId') || '';
+          draft.phase = (fd.get('phase') || '').trim();
+          draft.opponentName = (fd.get('opponentName') || '').trim();
+          draft.courseId = fd.get('courseId') || '';
+          draft.classroomId = fd.get('classroomId') || '';
+          draft.venue = (fd.get('venue') || '').trim();
+          draft.side = fd.get('side') || 'home';
+          draft.status = fd.get('status') || 'finished';
+          draft.goalsFor = parseInt(fd.get('goalsFor'), 10) || 0;
+          draft.goalsAgainst = parseInt(fd.get('goalsAgainst'), 10) || 0;
+          draft.hasPenalties = fd.get('hasPenalties') === 'on';
+          draft.penaltiesFor = parseInt(fd.get('penaltiesFor'), 10) || 0;
+          draft.penaltiesAgainst = parseInt(fd.get('penaltiesAgainst'), 10) || 0;
+          draft.notes = (fd.get('notes') || '').trim();
+
+          const idx = (state.db.matches || []).findIndex(m => m.id === draft.id);
+          if (idx >= 0) state.db.matches[idx] = draft;
+          else state.db.matches.push(draft);
+
+          await saveDB(state.db);
+          closeMatchModal();
+          render();
+          showToast('Partida salva e estatísticas atualizadas!');
+        });
+        return;
+      }
+
+      // Modal de Jogador
+      if (state.playerFormModal.open && state.playerFormModal.draft) {
+        const d = state.playerFormModal.draft;
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4 overflow-y-auto">
+            <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 my-auto">
+              <div class="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+                <h3 class="text-base font-extrabold text-navy-950">${state.playerFormModal.editId ? 'Editar Jogador' : 'Cadastrar Jogador'}</h3>
+                <button type="button" onclick="closePlayerModal()" class="text-slate-400 hover:text-navy-950 text-xl font-bold">×</button>
+              </div>
+              <form id="player-draft-form" class="space-y-3.5 text-xs">
+                <div>
+                  <label class="block font-semibold text-slate-600 mb-1">Nome Completo *</label>
+                  <input type="text" name="fullName" required value="${esc(d.fullName)}" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                </div>
+                <div class="grid grid-cols-3 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Nome na Camisa</label>
+                    <input type="text" name="jerseyName" value="${esc(d.jerseyName)}" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Número</label>
+                    <input type="number" min="0" max="999" name="number" value="${esc(d.number)}" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Posição</label>
+                    <input type="text" name="position" value="${esc(d.position)}" placeholder="Ex: Atacante" class="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Situação</label>
+                    <select name="status" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                      <option value="active" ${d.status === 'active' ? 'selected' : ''}>Ativo</option>
+                      <option value="inactive" ${d.status === 'inactive' ? 'selected' : ''}>Inativo</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block font-semibold text-slate-600 mb-1">Foto do Atleta</label>
+                    <input type="file" accept="image/*" onchange="handlePlayerPhotoUpload(this.files[0])" class="w-full text-[11px]" />
+                  </div>
+                </div>
+                ${d.photoData ? `<img src="${d.photoData}" class="w-16 h-16 rounded-xl object-cover border" />` : ''}
+                <div>
+                  <label class="block font-semibold text-slate-600 mb-1">Observações</label>
+                  <textarea name="notes" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300">${esc(d.notes || '')}</textarea>
+                </div>
+                <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button type="button" onclick="closePlayerModal()" class="px-4 py-2 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-primary font-semibold">Salvar</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('player-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(e.target);
+          const draft = state.playerFormModal.draft;
+          draft.fullName = fd.get('fullName').trim();
+          draft.jerseyName = (fd.get('jerseyName') || '').trim() || draft.fullName.split(' ')[0];
+          draft.number = fd.get('number') ? parseInt(fd.get('number'), 10) : '';
+          draft.position = (fd.get('position') || '').trim();
+          draft.status = fd.get('status') || 'active';
+          draft.notes = (fd.get('notes') || '').trim();
+
+          const idx = (state.db.players || []).findIndex(p => p.id === draft.id);
+          if (idx >= 0) state.db.players[idx] = draft;
+          else state.db.players.push(draft);
+
+          await saveDB(state.db);
+          closePlayerModal();
+          render();
+          showToast('Jogador salvo com sucesso!');
+        });
+        return;
+      }
+
+      // Modal de Temporada
+      if (state.seasonFormModal.open && state.seasonFormModal.draft) {
+        const d = state.seasonFormModal.draft;
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
+              <h3 class="text-base font-extrabold text-navy-950 mb-4">Nova Temporada</h3>
+              <form id="season-draft-form" class="space-y-3 text-xs">
+                <div><label class="block font-semibold mb-1">Nome *</label><input type="text" name="name" required placeholder="Temporada 2026" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div><label class="block font-semibold mb-1">Ano *</label><input type="number" name="year" required value="${d.year}" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                  <div><label class="block font-semibold mb-1">Situação</label><select name="status" class="w-full px-3 py-2 rounded-lg border border-slate-300"><option value="active">Ativa</option><option value="finished">Encerrada</option></select></div>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div><label class="block font-semibold mb-1">Início</label><input type="date" name="startDate" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                  <div><label class="block font-semibold mb-1">Encerramento</label><input type="date" name="endDate" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                </div>
+                <div><label class="block font-semibold mb-1">Descrição</label><textarea name="description" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300"></textarea></div>
+                <div class="flex justify-end gap-2 pt-3">
+                  <button type="button" onclick="state.seasonFormModal.open = false; renderModalContainer();" class="px-4 py-2 rounded-xl border font-semibold">Cancelar</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-primary font-semibold">Salvar</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+        document.getElementById('season-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(e.target);
+          state.db.seasons.push({
+            id: uid('sea'),
+            name: fd.get('name').trim(),
+            year: parseInt(fd.get('year'), 10),
+            startDate: fd.get('startDate') || '',
+            endDate: fd.get('endDate') || '',
+            status: fd.get('status') || 'active',
+            description: (fd.get('description') || '').trim(),
+            coverPhotoId: null
+          });
+          await saveDB(state.db);
+          state.seasonFormModal.open = false;
+          render();
+          showToast('Temporada criada!');
+        });
+        return;
+      }
+
+      // Modal de Campeonato
+      if (state.championshipFormModal.open && state.championshipFormModal.draft) {
+        const d = state.championshipFormModal.draft;
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
+              <h3 class="text-base font-extrabold text-navy-950 mb-4">Novo Campeonato</h3>
+              <form id="champ-draft-form" class="space-y-3 text-xs">
+                <div><label class="block font-semibold mb-1">Nome *</label><input type="text" name="name" required placeholder="Ex: Interclasses 2026" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div><label class="block font-semibold mb-1">Ano</label><input type="number" name="year" value="${d.year}" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                  <div><label class="block font-semibold mb-1">Temporada</label><select name="seasonId" class="w-full px-3 py-2 rounded-lg border border-slate-300"><option value="">Nenhuma</option>${(state.db.seasons || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></div>
+                </div>
+                <div><label class="block font-semibold mb-1">Formato</label><input type="text" name="format" placeholder="Ex: Pontos corridos, Mata-mata" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div><label class="block font-semibold mb-1">Descrição</label><textarea name="description" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300"></textarea></div>
+                <div class="flex justify-end gap-2 pt-3">
+                  <button type="button" onclick="state.championshipFormModal.open = false; renderModalContainer();" class="px-4 py-2 rounded-xl border font-semibold">Cancelar</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-primary font-semibold">Salvar</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+        document.getElementById('champ-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(e.target);
+          state.db.championships.push({
+            id: uid('champ'),
+            name: fd.get('name').trim(),
+            year: parseInt(fd.get('year'), 10) || new Date().getFullYear(),
+            seasonId: fd.get('seasonId') || '',
+            format: (fd.get('format') || '').trim(),
+            status: 'active',
+            description: (fd.get('description') || '').trim()
+          });
+          await saveDB(state.db);
+          state.championshipFormModal.open = false;
+          render();
+          showToast('Campeonato cadastrado!');
+        });
+        return;
+      }
+
+      // Modal de Foto
+      if (state.photoUploadModal.open && state.photoUploadModal.draft) {
+        const d = state.photoUploadModal.draft;
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
+              <h3 class="text-base font-extrabold text-navy-950 mb-4">Enviar Fotografia</h3>
+              <form id="photo-draft-form" class="space-y-3 text-xs">
+                <div><label class="block font-semibold mb-1">Imagem *</label><input type="file" accept="image/*" required onchange="handleGalleryPhotoFile(this.files[0])" class="w-full text-[11px]" /></div>
+                ${d.dataUrl ? `<img src="${d.dataUrl}" class="w-full h-36 object-cover rounded-xl border" />` : ''}
+                <div><label class="block font-semibold mb-1">Título *</label><input type="text" name="title" required placeholder="Ex: Final contra 3º DS A" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div><label class="block font-semibold mb-1">Temporada</label><select name="seasonId" class="w-full px-3 py-2 rounded-lg border border-slate-300"><option value="">Geral</option>${(state.db.seasons || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></div>
+                  <div><label class="block font-semibold mb-1">Data</label><input type="date" name="takenAt" value="${esc(d.takenAt)}" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                </div>
+                <div><label class="block font-semibold mb-1">Legenda</label><textarea name="caption" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300"></textarea></div>
+                <label class="inline-flex items-center gap-2 font-semibold cursor-pointer"><input type="checkbox" name="isCover" /> Definir como foto de capa</label>
+                <div class="flex justify-end gap-2 pt-3">
+                  <button type="button" onclick="state.photoUploadModal.open = false; renderModalContainer();" class="px-4 py-2 rounded-xl border font-semibold">Cancelar</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-primary font-semibold">Salvar Foto</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+        document.getElementById('photo-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          if (!state.photoUploadModal.draft.dataUrl) {
+            showToast('Selecione uma imagem válida.', 'error');
+            return;
+          }
+          const fd = new FormData(e.target);
+          const isCover = fd.get('isCover') === 'on';
+          const seaId = fd.get('seasonId') || '';
+          const newPhoto = {
+            id: uid('pho'),
+            seasonId: seaId,
+            title: fd.get('title').trim(),
+            caption: (fd.get('caption') || '').trim(),
+            takenAt: fd.get('takenAt') || '',
+            dataUrl: state.photoUploadModal.draft.dataUrl,
+            isCover
+          };
+          if (isCover) {
+            (state.db.photos || []).forEach(p => { if (p.seasonId === seaId) p.isCover = false; });
+          }
+          state.db.photos.push(newPhoto);
+          if (isCover && seaId) {
+            const s = (state.db.seasons || []).find(x => x.id === seaId);
+            if (s) s.coverPhotoId = newPhoto.id;
+          }
+          await saveDB(state.db);
+          state.photoUploadModal.open = false;
+          render();
+          showToast('Fotografia adicionada à galeria!');
+        });
+        return;
+      }
+
+      // Modal de Novo Usuário
+      if (state.userFormModal.open && state.userFormModal.draft) {
+        container.innerHTML = `
+          <div class="fixed inset-0 z-50 bg-navy-950/70 flex items-center justify-center p-4">
+            <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
+              <h3 class="text-base font-extrabold text-navy-950 mb-4">Criar Novo Usuário</h3>
+              <form id="user-draft-form" class="space-y-3 text-xs">
+                <div><label class="block font-semibold mb-1">Nome *</label><input type="text" name="name" required class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div><label class="block font-semibold mb-1">E-mail *</label><input type="email" name="email" required class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div><label class="block font-semibold mb-1">Senha (mín. 8 caracteres) *</label><input type="password" name="password" required minlength="8" class="w-full px-3 py-2 rounded-lg border border-slate-300" /></div>
+                <div>
+                  <label class="block font-semibold mb-1">Nível de Permissão</label>
+                  <select name="role" class="w-full px-3 py-2 rounded-lg border border-slate-300">
+                    <option value="admin">Administrador (acesso completo)</option>
+                    <option value="viewer">Consulta (somente leitura)</option>
+                  </select>
+                </div>
+                <div class="flex justify-end gap-2 pt-3">
+                  <button type="button" onclick="state.userFormModal.open = false; renderModalContainer();" class="px-4 py-2 rounded-xl border font-semibold">Cancelar</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-primary font-semibold">Criar Usuário</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+        document.getElementById('user-draft-form').addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(e.target);
+          const email = fd.get('email').trim().toLowerCase();
+          if ((state.db.users || []).some(u => u.email.toLowerCase() === email)) {
+            showToast('Já existe um usuário com este e-mail.', 'error');
+            return;
+          }
+          const salt = uid('salt');
+          const passwordHash = await hashPassword(fd.get('password'), salt);
+          state.db.users.push({
+            id: uid('usr'),
+            name: fd.get('name').trim(),
+            email,
+            role: fd.get('role') === 'admin' ? 'admin' : 'viewer',
+            salt,
+            passwordHash,
+            active: true,
+            createdAt: new Date().toISOString().slice(0, 10)
+          });
+          await saveDB(state.db);
+          state.userFormModal.open = false;
+          render();
+          showToast('Novo usuário autorizado criado!');
+        });
+        return;
+      }
+
+      container.innerHTML = '';
+    }
+
+    function syncMatchDraftCourse(courseId) {
+      if (!state.matchFormModal.draft) return;
+      state.matchFormModal.draft.courseId = courseId;
+      state.matchFormModal.draft.classroomId = '';
+      renderModalContainer();
+    }
+    function toggleDraftPenalties(checked) {
+      if (!state.matchFormModal.draft) return;
+      state.matchFormModal.draft.hasPenalties = checked;
+      renderModalContainer();
+    }
+    function addLineupRow() {
+      state.matchFormModal.draft.lineup.push({ playerId: '', role: 'starter', position: '', isCaptain: false, enteredField: true });
+      renderModalContainer();
+    }
+    function updateDraftLineup(idx, field, value) {
+      state.matchFormModal.draft.lineup[idx][field] = value;
+      if (field === 'isCaptain' && value === true) {
+        state.matchFormModal.draft.lineup.forEach((r, i) => { if (i !== idx) r.isCaptain = false; });
+      }
+      renderModalContainer();
+    }
+    function removeDraftLineup(idx) {
+      state.matchFormModal.draft.lineup.splice(idx, 1);
+      renderModalContainer();
+    }
+    function addGoalRow() {
+      state.matchFormModal.draft.goals.push({ id: uid('gl'), team: 'ptech', scorerType: 'player', playerId: '', assistPlayerId: '', minute: '', goalType: '', notes: '' });
+      renderModalContainer();
+    }
+    function updateDraftGoal(idx, field, value) {
+      const g = state.matchFormModal.draft.goals[idx];
+      g[field] = value;
+      if (field === 'scorerType') {
+        g.team = value === 'opponent' ? 'opponent' : 'ptech';
+        if (value !== 'player') {
+          g.playerId = '';
+          g.assistPlayerId = '';
+        }
+      }
+      renderModalContainer();
+    }
+    function removeDraftGoal(idx) {
+      state.matchFormModal.draft.goals.splice(idx, 1);
+      renderModalContainer();
+    }
+
+    async function handlePlayerPhotoUpload(file) {
+      if (!file || !state.playerFormModal.draft) return;
+      try {
+        state.playerFormModal.draft.photoData = await compressImageFile(file, 480, 0.8);
+        renderModalContainer();
+      } catch (e) {
+        showToast(e.message, 'error');
+      }
+    }
+
+    async function handleGalleryPhotoFile(file) {
+      if (!file || !state.photoUploadModal.draft) return;
+      try {
+        state.photoUploadModal.draft.dataUrl = await compressImageFile(file, 1080, 0.78);
+        renderModalContainer();
+      } catch (e) {
+        showToast(e.message, 'error');
+      }
+    }
+
+    /**
+     * =========================================================================
+     * RENDERIZAÇÃO DE GRÁFICOS
+     * =========================================================================
+     */
+    function mountCharts(stats) {
+      destroyCharts();
+      if (typeof Chart === 'undefined') return;
+
+      const makeChart = (canvasId, config) => {
+        const canvas = document.getElementById(canvasId);
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        chartsInstances.push(new Chart(ctx, config));
+      };
+
+      if (state.activeNav === 'dashboard') {
+        makeChart('chart-wdl', {
+          type: 'doughnut',
+          data: {
+            labels: ['Vitórias', 'Empates', 'Derrotas'],
+            datasets: [{
+              data: [stats.wins, stats.draws, stats.losses],
+              backgroundColor: ['#10B981', '#F59E0B', '#EF4444'],
+              borderWidth: 0
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } }
+          }
+        });
+
+        makeChart('chart-monthly-goals', {
+          type: 'bar',
+          data: {
+            labels: stats.byMonth.map(m => m.label),
+            datasets: [
+              { label: 'Gols Marcados', data: stats.byMonth.map(m => m.goalsFor), backgroundColor: '#3B82F6', borderRadius: 6 },
+              { label: 'Gols Sofridos', data: stats.byMonth.map(m => m.goalsAgainst), backgroundColor: '#94A3B8', borderRadius: 6 }
+            ]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } },
+            plugins: { legend: { position: 'top', labels: { boxWidth: 12, font: { size: 11 } } } }
+          }
+        });
+      }
+
+      if (state.activeNav === 'analytics') {
+        const scorers = [...stats.playersList].filter(p => p.goals > 0).sort((a, b) => b.goals - a.goals).slice(0, 8);
+        makeChart('chart-scorers-bar', {
+          type: 'bar',
+          data: {
+            labels: scorers.map(s => s.player.jerseyName || s.player.fullName),
+            datasets: [{ label: 'Gols', data: scorers.map(s => s.goals), backgroundColor: '#172B4D', borderRadius: 6 }]
+          },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+        });
+
+        makeChart('chart-scorers-doughnut', {
+          type: 'doughnut',
+          data: {
+            labels: scorers.map(s => s.player.jerseyName || s.player.fullName),
+            datasets: [{
+              data: scorers.map(s => s.goals),
+              backgroundColor: ['#0F172A', '#3B82F6', '#10B981', '#F59E0B', '#6366F1', '#EC4899', '#14B8A6', '#8B5CF6']
+            }]
+          },
+          options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { boxWidth: 12, font: { size: 11 } } } } }
+        });
+
+        const assisters = [...stats.playersList].filter(p => p.assists > 0).sort((a, b) => b.assists - a.assists).slice(0, 8);
+        makeChart('chart-assists-bar', {
+          type: 'bar',
+          data: {
+            labels: assisters.map(s => s.player.jerseyName || s.player.fullName),
+            datasets: [{ label: 'Assistências', data: assisters.map(s => s.assists), backgroundColor: '#3B82F6', borderRadius: 6 }]
+          },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+        });
+
+        makeChart('chart-courses-bar', {
+          type: 'bar',
+          data: {
+            labels: stats.byCourse.map(c => c.name),
+            datasets: [{ label: 'Gols Marcados contra Curso', data: stats.byCourse.map(c => c.gf), backgroundColor: '#0F172A', borderRadius: 6 }]
+          },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+        });
+      }
+
+      if (state.activeNav === 'players' && state.selectedPlayerId) {
+        const pStat = stats.playersList.find(x => x.player.id === state.selectedPlayerId);
+        if (pStat) {
+          const seasonsArr = Object.values(pStat.bySeason);
+          makeChart('chart-player-season', {
+            type: 'bar',
+            data: {
+              labels: seasonsArr.map(x => x.label),
+              datasets: [{ label: 'Gols', data: seasonsArr.map(x => x.goals), backgroundColor: '#3B82F6', borderRadius: 6 }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+          });
+
+          const monthsArr = Object.values(pStat.byMonth).sort((a, b) => a.key.localeCompare(b.key));
+          makeChart('chart-player-month', {
+            type: 'line',
+            data: {
+              labels: monthsArr.map(x => x.label),
+              datasets: [{ label: 'Gols no Mês', data: monthsArr.map(x => x.goals), borderColor: '#172B4D', backgroundColor: 'rgba(59, 130, 246, 0.15)', fill: true, tension: 0.3 }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
+          });
+        }
+      }
+    }
+
+    /**
+     * =========================================================================
+     * LAYOUT PRINCIPAL (ABERTO PARA TODOS + BOTÃO ESCONDIDO PARA LOGIN ADMIN)
+     * =========================================================================
+     */
+    const BASE_NAV_ITEMS = [
+      { id: 'dashboard', label: 'Dashboard' },
+      { id: 'matches', label: 'Partidas' },
+      { id: 'players', label: 'Jogadores' },
+      { id: 'opponents', label: 'Adversários' },
+      { id: 'championships', label: 'Campeonatos' },
+      { id: 'analytics', label: 'Estatísticas e Análises' },
+      { id: 'seasons', label: 'Temporadas e Galeria' },
+      { id: 'settings', label: 'Backup e Dados' }
+    ];
+
+    let currentComputedStats = null;
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+
+      const filteredMatches = filterMatches(state.db, state.filters);
+      const stats = computeAnalytics(state.db, filteredMatches);
+      currentComputedStats = stats;
+
+      const navItems = isAdmin()
+        ? [...BASE_NAV_ITEMS, { id: 'users', label: 'Usuários Admin' }]
+        : BASE_NAV_ITEMS;
+
+      const q = (state.globalSearch || '').trim().toLowerCase();
+      const searchMatches = q
+        ? {
+            players: (state.db.players || []).filter(p => p.fullName.toLowerCase().includes(q) || (p.jerseyName || '').toLowerCase().includes(q)),
+            matches: (state.db.matches || []).filter(m => (m.opponentName || '').toLowerCase().includes(q) || (m.venue || '').toLowerCase().includes(q)),
+            courses: (state.db.courses || []).filter(c => c.name.toLowerCase().includes(q)),
+            classrooms: (state.db.classrooms || []).filter(c => c.name.toLowerCase().includes(q)),
+            championships: (state.db.championships || []).filter(c => c.name.toLowerCase().includes(q)),
+            seasons: (state.db.seasons || []).filter(s => s.name.toLowerCase().includes(q))
+          }
+        : null;
+
+      let areaContent = '';
+      switch (state.activeNav) {
+        case 'dashboard':
+          areaContent = renderDashboard(stats);
+          break;
+        case 'matches':
+          areaContent = renderMatchesArea(filteredMatches);
+          break;
+        case 'players':
+          areaContent = renderPlayersArea(stats);
+          break;
+        case 'opponents':
+          areaContent = renderOpponentsArea(stats);
+          break;
+        case 'championships':
+          areaContent = renderChampionshipsArea(stats);
+          break;
+        case 'analytics':
+          areaContent = renderAnalyticsArea(stats);
+          break;
+        case 'seasons':
+          areaContent = renderSeasonsAndGalleryArea();
+          break;
+        case 'users':
+          areaContent = renderUsersArea();
+          break;
+        case 'settings':
+          areaContent = renderSettingsArea();
+          break;
+        default:
+          areaContent = renderDashboard(stats);
+      }
+
+      root.innerHTML = `
+        <div class="min-h-screen flex flex-col lg:flex-row">
+          <!-- Sidebar Desktop & Mobile -->
+          <aside class="no-print ${state.mobileMenuOpen ? 'block' : 'hidden'} lg:block w-full lg:w-64 bg-navy-950 text-white shrink-0 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-navy-900">
+            <div>
+              <div class="p-5 flex items-center justify-between border-b border-navy-900">
+                <div class="flex items-center gap-3">
+                  <!-- O escudo também funciona como atalho discreto se o visitante clicar -->
+                  <div onclick="openHiddenAdminLogin()" class="cursor-pointer select-none" title="3º P-Tech FC">
+                    ${renderCrestSVG(40)}
+                  </div>
+                  <div>
+                    <div class="font-extrabold text-base tracking-tight leading-none">3º P-Tech FC</div>
+                    <div class="text-[11px] text-blue-300 mt-1">Estatísticas & Histórico</div>
+                  </div>
+                </div>
+                <button type="button" onclick="state.mobileMenuOpen = false; render();" class="lg:hidden text-slate-400 hover:text-white text-xl">×</button>
+              </div>
+
+              <nav class="p-3 space-y-1">
+                ${navItems.map(item => {
+                  const active = state.activeNav === item.id;
+                  return `
+                    <button type="button" onclick="navigateTo('${item.id}')"
+                      class="w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between transition ${
+                        active
+                          ? 'bg-blue-600 text-white shadow-sm'
+                          : 'text-slate-300 hover:bg-navy-900 hover:text-white'
+                      }">
+                      <span>${esc(item.label)}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </nav>
+            </div>
+
+            <div class="p-4 border-t border-navy-900 text-xs">
+              ${
+                isAdmin()
+                  ? `
+                    <div class="flex items-center gap-2 mb-1">
+                      <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                      <span class="font-bold text-white truncate">${esc(state.currentUser.email)}</span>
+                    </div>
+                    <div class="text-[11px] text-blue-300 mb-3">Modo Administrador Ativo</div>
+                    <button type="button" onclick="logoutUser()" class="w-full py-2 rounded-xl bg-navy-900 hover:bg-red-600/90 text-slate-200 hover:text-white font-semibold transition">
+                      Sair do Modo Admin
+                    </button>
+                  `
+                  : `
+                    <div class="flex items-center justify-between text-[11px] text-slate-500 select-none">
+                      <span>3º P-Tech FC © 2026</span>
+                      <!-- Botão escondido/discreto no rodapé lateral para abrir o login do Admin de qualquer lugar -->
+                      <button type="button" onclick="openHiddenAdminLogin()" aria-label="Acesso restrito"
+                        class="w-6 h-6 rounded-full opacity-15 hover:opacity-80 focus:opacity-90 transition flex items-center justify-center text-slate-400 hover:text-blue-400">
+                        •
+                      </button>
+                    </div>
+                  `
+              }
+            </div>
+          </aside>
+
+          <!-- Área Principal -->
+          <div class="flex-1 flex flex-col min-w-0">
+            <header class="no-print sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <button type="button" onclick="state.mobileMenuOpen = !state.mobileMenuOpen; render();" class="lg:hidden p-2 rounded-lg border border-slate-200 text-navy-950 font-bold text-sm">
+                  ☰
+                </button>
+                <div class="flex items-center gap-2.5">
+                  <span onclick="openHiddenAdminLogin()" class="hidden sm:inline-flex cursor-pointer">${renderCrestSVG(32)}</span>
+                  <h1 class="text-base sm:text-lg font-extrabold text-navy-950 tracking-tight">3º P-Tech FC</h1>
+                </div>
+              </div>
+
+              <div class="relative flex-1 max-w-md">
+                <input type="search" value="${esc(state.globalSearch)}"
+                  oninput="state.globalSearch = this.value; render();"
+                  placeholder="Pesquisa global: jogadores, partidas, cursos, salas..."
+                  class="w-full px-3.5 py-2 rounded-xl bg-slate-100 focus:bg-white border border-transparent focus:border-blue-500 text-xs focus:outline-none transition" />
+                ${
+                  searchMatches
+                    ? `<div class="absolute left-0 right-0 mt-1.5 bg-white rounded-2xl shadow-xl border border-slate-200 p-3 z-40 max-h-80 overflow-y-auto text-xs space-y-2">
+                        <div class="flex justify-between items-center text-[11px] text-slate-400">
+                          <span>Resultados da pesquisa global</span>
+                          <button type="button" onclick="state.globalSearch = ''; render();" class="text-blue-600 font-semibold">Limpar</button>
+                        </div>
+                        ${searchMatches.players.map(p => `<div onclick="state.globalSearch=''; openPlayerDetail('${esc(p.id)}');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Jogador:</b> ${esc(p.fullName)}</div>`).join('')}
+                        ${searchMatches.matches.map(m => `<div onclick="state.globalSearch=''; openMatchDetail('${esc(m.id)}');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Partida:</b> vs ${esc(m.opponentName)} (${formatDateBR(m.date)})</div>`).join('')}
+                        ${searchMatches.courses.map(c => `<div onclick="state.globalSearch=''; navigateTo('opponents');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Curso:</b> ${esc(c.name)}</div>`).join('')}
+                        ${searchMatches.classrooms.map(c => `<div onclick="state.globalSearch=''; navigateTo('opponents');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Sala:</b> ${esc(c.name)}</div>`).join('')}
+                        ${searchMatches.championships.map(c => `<div onclick="state.globalSearch=''; navigateTo('championships');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Campeonato:</b> ${esc(c.name)}</div>`).join('')}
+                        ${searchMatches.seasons.map(s => `<div onclick="state.globalSearch=''; navigateTo('seasons');" class="p-2 rounded-lg hover:bg-slate-50 cursor-pointer"><b>Temporada:</b> ${esc(s.name)}</div>`).join('')}
+                      </div>`
+                    : ''
+                }
+              </div>
+
+              <div class="flex items-center gap-2 text-xs">
+                ${
+                  isAdmin()
+                    ? `<span class="px-2.5 py-1 rounded-full font-semibold bg-navy-950 text-white">Admin</span>`
+                    : `<!-- Gatilho escondido/invisível no canto superior direito acessível de qualquer tela -->
+                       <button type="button" onclick="openHiddenAdminLogin()" aria-label="Configuração"
+                         class="w-7 h-7 rounded-full opacity-0 hover:opacity-20 focus:opacity-40 transition cursor-default"
+                         title=""></button>`
+                }
+              </div>
+            </header>
+
+            <main class="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+              ${areaContent}
+            </main>
+          </div>
+        </div>
+        <div id="toast-container"></div>
+        <div id="modal-container"></div>
+      `;
+
+      const remoteForm = document.getElementById('remote-sync-form');
+      if (remoteForm) {
+        remoteForm.addEventListener('submit', async e => {
+          e.preventDefault();
+          if (!canMutate()) return;
+          const fd = new FormData(remoteForm);
+          state.db.meta.remoteSyncUrl = (fd.get('remoteSyncUrl') || '').trim();
+          state.db.meta.remoteApiKey = (fd.get('remoteApiKey') || '').trim();
+          await saveDB(state.db);
+          render();
+          showToast('Configurações de persistência remota salvas.');
+        });
+      }
+
+      renderModalContainer();
+      renderToastOnly();
+      mountCharts(stats);
+    }
+
+    function navigateTo(navId) {
+      state.activeNav = navId;
+      state.selectedMatchId = null;
+      state.selectedPlayerId = null;
+      state.mobileMenuOpen = false;
+      render();
+    }
+
+    // Atalho de teclado universal Ctrl+Shift+L para abrir o login do Admin de qualquer lugar
+    window.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        openHiddenAdminLogin();
+      }
+    });
+
+    window.addEventListener('DOMContentLoaded', async () => {
+      await ensureMasterAdminAccount(state.db);
+      await saveDB(state.db);
+      restoreSession();
+      render();
+    });
+  </script>
+</body>
+</html>
